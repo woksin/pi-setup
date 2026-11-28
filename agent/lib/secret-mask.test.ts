@@ -90,6 +90,95 @@ test("source file line references are not named credentials", () => {
 	}
 });
 
+test("grep and ripgrep source locations are not named credentials", () => {
+	for (const [path, code] of [
+		["extensions/secret-mask.ts", 'import type { X } from "y";'],
+		["src/token-store.ts", "initialize();"],
+		["src/views/password-reset.tsx", "renderReset();"],
+		["scripts/api_key.py", "import secrets"],
+		["src/password-reset.cs", "Initialize();"],
+	]) {
+		for (const location of ["1", "42:7"]) {
+			const source = [path, location, code].join(":");
+			for (const mode of [undefined, "outbound"] as const) {
+				assert.deepEqual(scan(source, [], { mode }), { text: source, count: 0, kinds: [], skipped: false }, source);
+			}
+		}
+	}
+});
+
+test("grep locations do not exempt named credentials", () => {
+	const value = ["qB7vR3mL", "8kW2jN5z"].join("");
+	for (const source of [
+		["secret", value].join(": "), ["db_password", value].join(": "), ["config.secret.ts", value].join(": "),
+		["db_password", "42", value].join(":"), ["secret.txt", "42", value].join(":"),
+		["config.secret.ts", `42:${value}`].join("="),
+		["config.secret.ts", `"42:${value}"`].join(":"), ["config.secret.ts", `'42:${value}'`].join(":"),
+		["extensions/secret-mask.ts", "42", ["db_password", value].join("=")].join(":"),
+	]) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(value), source);
+		}
+	}
+});
+
+test("a digit-only credential after an rg column location stays masked and keeps the location", () => {
+	const pin = ["4815", "1623", "42"].join("");
+	const location = ["secret.json", "42", "7"].join(":") + ":";
+	for (const mode of [undefined, "outbound"] as const) {
+		const result = scan(location + pin, [], { mode });
+		assert.equal(result.count, 1);
+		assert.ok(!result.text.includes(pin));
+	}
+});
+
+test("grep source-line exemption needs a bare colon value with no call arguments", () => {
+	const pin = ["4815", "1623", "42"].join("");
+	const arg = ["Syn7", "hetic42"].join("");
+	for (const [source, value] of [
+		[["config.secret.ts", `"42:Initialize(${arg})"`].join(":"), arg],
+		[["config.secret.ts", `42:Initialize(${arg})`].join(":"), arg],
+		[["src/token_store.py", "42", "7", `initialize(db_password=${pin})`].join(":"), pin],
+		[["secret.ts", `"42:Initialize()"`].join(":"), "Initialize()"],
+		[["secret.ts", "42:Initialize()"].join("="), "Initialize()"],
+		[["secret.ts", "42:import&mode=test"].join(":"), "import"],
+	] as const) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(value), source);
+		}
+	}
+});
+
+test("grep source-line exemption needs grep's adjacent colon and a code file", () => {
+	for (const [source, value] of [
+		[["db.password.yaml", " 42:Initialize()"].join(":"), "42:Initialize()"],
+		[["db.password.ts", " 42:Initialize()"].join(":"), "42:Initialize()"],
+		[["db.password.yaml", "42:Initialize()"].join(":"), "42:Initialize()"],
+		[["config.secret.json", "42:import"].join(":"), "42:import"],
+	] as const) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(value), source);
+		}
+	}
+});
+
+test("grep locations keep masking short and dotted bare values", () => {
+	for (const value of [["Ab12", "Cd"].join(""), ["Ab12", "Cd34"].join("."), ["abcd", "efgh"].join(""), ["db_password", ["Ab12", "Cd"].join("")].join("="), ["password", "X9Q="].join("")]) {
+		const source = ["secret.json", "42", value].join(":");
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.equal(result.count, 1, source);
+			assert.ok(!result.text.includes(value), source);
+		}
+	}
+});
+
 test("file reference exemptions never apply to dotted properties or non-line values", () => {
 	for (const source of [
 		"db.password=" + "hunter2" + "xyz77Q", "app.secret: " + "AbC123" + "xYz789", "secret.json:" + "4f9a8b" + "7c6d5e",
