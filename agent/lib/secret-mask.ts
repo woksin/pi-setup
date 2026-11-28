@@ -369,39 +369,50 @@ function sourceFieldValue(text: string, index: number, field: string, value: str
 	return declaration.test(text);
 }
 
+const CONNECTION_FIELDS = /(?<![\w$.-])(["']?)([A-Za-z_$][\w$.-]{0,255})\1[ \t]*([=:])[ \t]*(?:(["'])((?:\\.|(?!\4)[^\\\r\n])*)\4|([^\s"';,&]{8,}))/gd;
+
 function connections(text: string, out: Candidate[]): void {
-	const fields = /(?<![\w$.-])(["']?)([A-Za-z_$][\w$.-]{0,255})\1[ \t]*([=:])[ \t]*(?:(["'])((?:\\.|(?!\4)[^\\\r\n])*)\4|([^\s"';,&]{8,}))/gd;
+	const fields = new RegExp(CONNECTION_FIELDS);
 	let rescannedLineEnd = -1;
-	for (let match = fields.exec(text); match; match = fields.exec(text)) {
-		const [, keyQuote, field, separator, valueQuote] = match;
-		const group = valueQuote ? 5 : 6;
-		const value = match[group];
-		const [start, end] = match.indices![group]!;
+	for (const match of text.matchAll(fields)) {
+		judgeField(text, match, out);
 		// A grep location (`path:line[:column]:`) swallows the matched line into its bare value.
-		// Rescan from the line content so a credential field inside it is still judged.
+		// Also judge the fields inside that line content, without moving the main scan.
 		// At most one rescan per line keeps the scan linear.
-		const location = !valueQuote && separator === ":" && match.index > rescannedLineEnd ? /^\d+:(?:\d+:)?/.exec(value) : null;
-		if (location) {
-			fields.lastIndex = start + location[0].length;
-			const lineEnd = text.indexOf("\n", start);
-			rescannedLineEnd = lineEnd < 0 ? text.length : lineEnd;
-		}
-		if (!isSecretKey(field)) continue;
-		// The bare-value capture excludes delimiters; retain that code-expression signal.
-		const terminated = text[end] === "," || (text[end] === ";" && !adoPassword(text, match.index, field, separator));
-		// A JS declaration's regex literal may contain quotes that truncate the capture.
-		const regexLiteral = !valueQuote && value.startsWith("/")
-			&& /\b(?:const|let|var)[ \t]+$/.test(text.slice(text.lastIndexOf("\n", match.index) + 1, match.index));
-		if (value.length < 8 || regexLiteral || !secretValue(value, !!valueQuote, terminated)) continue;
-		// Do not infer prose or code from a bare prefix cut off by a quote or '&'.
-		const bareColon = separator === ":" && !keyQuote && !valueQuote && /^[\s,;]?$/.test(text[end] ?? "");
-		// Only a bare, unquoted, fully captured value can be a grep source line.
-		// grep prints `path:line:` with no whitespace; config files (yaml, json, …) never qualify.
-		const adjacent = match.indices![3]![1] === start;
-		if (bareColon && adjacent && grepSourceLine(field, value)) continue;
-		if (bareColon && (proseField(text, match.index, field, value) || sourceFieldValue(text, match.index, field, value))) continue;
-		connectionCandidate(text, field, [start, end], out);
+		const [, , , separator, valueQuote] = match;
+		if (valueQuote || separator !== ":" || match.index <= rescannedLineEnd) continue;
+		const [start] = match.indices![6]!;
+		const location = /^\d+:(?:\d+:)?/.exec(match[6]);
+		if (!location) continue;
+		const lineEnd = text.indexOf("\n", start);
+		rescannedLineEnd = lineEnd < 0 ? text.length : lineEnd;
+		const inner = new RegExp(CONNECTION_FIELDS);
+		inner.lastIndex = start + location[0].length;
+		for (let nested = inner.exec(text); nested && nested.index < rescannedLineEnd; nested = inner.exec(text)) judgeField(text, nested, out);
 	}
+}
+
+function judgeField(text: string, match: RegExpMatchArray, out: Candidate[]): void {
+	const [, keyQuote, field, separator, valueQuote] = match;
+	if (!isSecretKey(field)) return;
+	const group = valueQuote ? 5 : 6;
+	const value = match[group];
+	const [start, end] = match.indices![group]!;
+	const index = match.index!;
+	// The bare-value capture excludes delimiters; retain that code-expression signal.
+	const terminated = text[end] === "," || (text[end] === ";" && !adoPassword(text, index, field, separator));
+	// A JS declaration's regex literal may contain quotes that truncate the capture.
+	const regexLiteral = !valueQuote && value.startsWith("/")
+		&& /\b(?:const|let|var)[ \t]+$/.test(text.slice(text.lastIndexOf("\n", index) + 1, index));
+	if (value.length < 8 || regexLiteral || !secretValue(value, !!valueQuote, terminated)) return;
+	// Do not infer prose or code from a bare prefix cut off by a quote or '&'.
+	const bareColon = separator === ":" && !keyQuote && !valueQuote && /^[\s,;]?$/.test(text[end] ?? "");
+	// Only a bare, unquoted, fully captured value can be a grep source line.
+	// grep prints `path:line:` with no whitespace; config files (yaml, json, …) never qualify.
+	const adjacent = match.indices![3]![1] === start;
+	if (bareColon && adjacent && grepSourceLine(field, value)) return;
+	if (bareColon && (proseField(text, index, field, value) || sourceFieldValue(text, index, field, value))) return;
+	connectionCandidate(text, field, [start, end], out);
 }
 
 function values(text: string, pattern: RegExp, kind: string, out: Candidate[], offset = 0, group = 2): void {
@@ -530,17 +541,26 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 	for (const pattern of options.mode === "outbound" ? [] : allowlist) { try { allowed.push(new RegExp(pattern)); } catch { /* invalid exemptions do not allow anything */ } }
 	// Prefer the whole containing value, then the more specific earlier recognizer on ties.
 	out.sort((a, b) => a.start - b.start || b.end - a.end);
-	let until = 0, renderedUntil = 0, protectedIndex = 0;
+	let until = 0, renderedUntil = 0, protectedIndex = 0, lastRedacted = false;
 	let lineCursor = 0, line = 1;
 	const chunks: string[] = [];
 	for (const candidate of out) {
 		while (protectedIndex < protectedSpans.length && protectedSpans[protectedIndex].end <= candidate.start) protectedIndex++;
 		const protectedSpan = protectedSpans[protectedIndex];
 		const coarse = candidate.kind === "kube-data" && candidate.end - candidate.start > SECTION_LIMIT;
-		if (candidate.start < until || (!coarse && protectedSpan && candidate.end > protectedSpan.start)) continue;
+		if (candidate.start < until) {
+			// An overlapping candidate that reaches further extends the previous redaction to its end.
+			if (lastRedacted && candidate.end > until && !(protectedSpan && candidate.end > protectedSpan.start)) {
+				until = renderedUntil = candidate.end;
+			}
+			continue;
+		}
+		if (!coarse && protectedSpan && candidate.end > protectedSpan.start) continue;
 		until = candidate.end;
+		lastRedacted = false;
 		const value = text.slice(candidate.start, candidate.end);
 		if (allowed.some(pattern => pattern.test(value))) continue;
+		lastRedacted = true;
 		if (result.findings && result.findings.length < MAX_FINDINGS) {
 			for (; lineCursor < candidate.start; lineCursor++) if (text[lineCursor] === "\n") line++;
 			result.findings.push({ kind: candidate.kind, line, ...(candidate.via ? { via: candidate.via } : {}) });

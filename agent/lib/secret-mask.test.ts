@@ -131,6 +131,8 @@ test("a credential field on a grep result line stays masked", () => {
 		["deploy/app.env", "7", ["API_TOKEN", value].join("=")].join(":"),
 		["x.yaml", "3", "5", ["password", value].join(": ")].join(":"),
 		["src/token.ts", "9", ["const secret", `"${value}"`].join(" = ")].join(":"),
+		["deploy.yaml", "3", ["command: db_password", value].join("=") + " ./start"].join(":"),
+		["settings.yaml", "3", `database: {db_password: "${value}"}`].join(":"),
 	];
 	for (const source of [...lines, lines.join("\n")]) {
 		for (const mode of [undefined, "outbound"] as const) {
@@ -139,6 +141,25 @@ test("a credential field on a grep result line stays masked", () => {
 			assert.ok(!result.text.includes(value), source);
 		}
 	}
+});
+
+test("a URL password cut at '&' by a field match stays fully masked", () => {
+	const suffix = ["Zq9", "Wx7Lk"].join("");
+	const url = ["postgresql://user:A&", suffix, "@host/db"].join("");
+	for (const source of [["connection_string", url].join(": "), ["app.yaml", "4", ["connection_string", url].join(": ")].join(":")]) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(suffix), source);
+		}
+	}
+});
+
+test("grep location rescans stay linear across many result lines", () => {
+	const source = Array.from({ length: 20_000 }, (_, index) => `app.yaml:${index}:name: value-${index}`).join("\n");
+	const started = performance.now();
+	scan(source, []);
+	assert.ok(performance.now() - started < 2_000);
 });
 
 test("grep location rescans stay linear on long location-like tokens", () => {
