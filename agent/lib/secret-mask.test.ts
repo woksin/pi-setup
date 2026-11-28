@@ -124,6 +124,81 @@ test("grep locations do not exempt named credentials", () => {
 	}
 });
 
+test("a credential field on a grep result line stays masked", () => {
+	const value = ["qB7vR3mL", "8kW2jN5z"].join("");
+	const lines = [
+		["secrets.yaml", "3", ["db_password", value].join(": ")].join(":"),
+		["deploy/app.env", "7", ["API_TOKEN", value].join("=")].join(":"),
+		["x.yaml", "3", "5", ["password", value].join(": ")].join(":"),
+		["src/token.ts", "9", ["const secret", `"${value}"`].join(" = ")].join(":"),
+		["deploy.yaml", "3", ["command: db_password", value].join("=") + " ./start"].join(":"),
+		["settings.yaml", "3", `database: {db_password: "${value}"}`].join(":"),
+	];
+	for (const source of [...lines, lines.join("\n")]) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(value), source);
+		}
+	}
+});
+
+test("a URL password cut at '&' by a field match stays fully masked", () => {
+	const suffix = ["Zq9", "Wx7Lk"].join("");
+	const url = ["postgresql://user:A&", suffix, "@host/db"].join("");
+	for (const source of [["connection_string", url].join(": "), ["app.yaml", "4", ["connection_string", url].join(": ")].join(":")]) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(suffix), source);
+		}
+	}
+});
+
+test("an exempt candidate neither extends nor suppresses an independent redaction", () => {
+	const suffix = ["Zq9", "Wx7Lk"].join("");
+	const url = ["postgresql://user:A&", suffix, "@host/db"].join("");
+	const exempt = scan(["connection_string", url].join(": "), [`^A&${suffix}$`]);
+	assert.ok(exempt.text.includes(suffix));
+	assert.ok(!scan(["connection_string", url].join(": "), [`^A&${suffix}$`], { mode: "outbound" }).text.includes(suffix));
+	const prefixAllowed = scan(["deploy.yaml", "3", ["command: db_password", url].join("=")].join(":"), ["^postgresql://user:A$"]);
+	assert.ok(prefixAllowed.count >= 1);
+	assert.ok(!prefixAllowed.text.includes(suffix));
+});
+
+test("a grep-result field overlapping an oversized Secret masks the payload and keeps existing markers", () => {
+	const payload = "QQQQQ" + ["qB7vR3mL", "8kW2jN5z"].join("").repeat(9000);
+	const source = `app.yaml:1:password: 'qB7vR3mL8kW2jN5z{"apiVersion":"v1","kind":"Secret","data":{"n":"x'y","a":"[REDACTED:x]","fixture":"${payload}="}}`;
+	const result = scan(source, []);
+	assert.equal(result.count, 1);
+	assert.ok(!result.text.includes("QQQQQ"));
+	assert.ok(result.text.includes("[REDACTED:x]"));
+});
+
+test("nested Secret sections inside a redacted section stay fast with an allowlist", () => {
+	const inner = (n: number) => `{"kind":"Secret","data":{"f":"${"Ab12Cd34".repeat(n)}"}}`;
+	const source = `{"kind":"Secret","items":[${Array.from({ length: 24 }, () => inner(9000)).join(",")}]}`;
+	const started = performance.now();
+	scan(source, ["[a-z]+[0-9]+[A-Z]+[a-z]+[0-9]+Q"]);
+	assert.ok(performance.now() - started < 2_000);
+});
+
+test("grep location rescans stay linear across many result lines", () => {
+	const source = Array.from({ length: 20_000 }, (_, index) => `app.yaml:${index}:name: value-${index}`).join("\n");
+	const started = performance.now();
+	scan(source, []);
+	assert.ok(performance.now() - started < 2_000);
+});
+
+test("grep location rescans stay linear on long location-like tokens", () => {
+	for (const unit of ["a:1:", "secret:1:", "x.ts:1:2:"]) {
+		const source = unit.repeat(Math.ceil(200_000 / unit.length));
+		const started = performance.now();
+		scan(source, []);
+		assert.ok(performance.now() - started < 2_000, unit);
+	}
+});
+
 test("a digit-only credential after an rg column location stays masked and keeps the location", () => {
 	const pin = ["4815", "1623", "42"].join("");
 	const location = ["secret.json", "42", "7"].join(":") + ":";
