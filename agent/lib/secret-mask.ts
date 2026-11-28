@@ -541,38 +541,41 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 	for (const pattern of options.mode === "outbound" ? [] : allowlist) { try { allowed.push(new RegExp(pattern)); } catch { /* invalid exemptions do not allow anything */ } }
 	// Prefer the whole containing value, then the more specific earlier recognizer on ties.
 	out.sort((a, b) => a.start - b.start || b.end - a.end);
-	let until = 0, renderedUntil = 0, protectedIndex = 0, lastRedacted = false;
-	let lineCursor = 0, line = 1;
-	const chunks: string[] = [];
+	// Each candidate is judged on its own. A candidate inside an exempt value stays exempt; any other
+	// candidate is redacted, and overlapping redactions merge into one span through the farthest end.
+	const spans: { start: number; end: number; kind: string; via?: "field"; coarse: boolean }[] = [];
+	let protectedIndex = 0, allowedUntil = 0;
 	for (const candidate of out) {
 		while (protectedIndex < protectedSpans.length && protectedSpans[protectedIndex].end <= candidate.start) protectedIndex++;
 		const protectedSpan = protectedSpans[protectedIndex];
 		const coarse = candidate.kind === "kube-data" && candidate.end - candidate.start > SECTION_LIMIT;
-		if (candidate.start < until) {
-			// An overlapping candidate that reaches further extends the previous redaction to its end.
-			if (lastRedacted && candidate.end > until && !(protectedSpan && candidate.end > protectedSpan.start)) {
-				until = renderedUntil = candidate.end;
-			}
+		if (!coarse && protectedSpan && candidate.end > protectedSpan.start) continue;
+		if (candidate.end <= allowedUntil) continue;
+		if (allowed.some(pattern => pattern.test(text.slice(candidate.start, candidate.end)))) {
+			allowedUntil = Math.max(allowedUntil, candidate.end);
 			continue;
 		}
-		if (!coarse && protectedSpan && candidate.end > protectedSpan.start) continue;
-		until = candidate.end;
-		lastRedacted = false;
-		const value = text.slice(candidate.start, candidate.end);
-		if (allowed.some(pattern => pattern.test(value))) continue;
-		lastRedacted = true;
+		const last = spans.at(-1);
+		if (last && candidate.start < last.end) {
+			last.end = Math.max(last.end, candidate.end);
+			last.coarse ||= coarse;
+		} else spans.push({ ...candidate, coarse });
+	}
+	let renderedUntil = 0, lineCursor = 0, line = 1;
+	const chunks: string[] = [];
+	for (const span of spans) {
 		if (result.findings && result.findings.length < MAX_FINDINGS) {
-			for (; lineCursor < candidate.start; lineCursor++) if (text[lineCursor] === "\n") line++;
-			result.findings.push({ kind: candidate.kind, line, ...(candidate.via ? { via: candidate.via } : {}) });
+			for (; lineCursor < span.start; lineCursor++) if (text[lineCursor] === "\n") line++;
+			result.findings.push({ kind: span.kind, line, ...(span.via ? { via: span.via } : {}) });
 		}
-		const marker = `[REDACTED:${candidate.kind}]`;
+		const marker = `[REDACTED:${span.kind}]`;
 		// Existing markers inside a large section must not exempt its OTHER raw values.
-		const replacement = coarse ? value.split(/(\[REDACTED:[A-Za-z0-9-]{1,64}\])/g)
+		const replacement = span.coarse ? text.slice(span.start, span.end).split(/(\[REDACTED:[A-Za-z0-9-]{1,64}\])/g)
 			.map((part, index) => index % 2 ? part : part ? marker : "").join("") : marker;
-		chunks.push(text.slice(renderedUntil, candidate.start), replacement);
-		renderedUntil = candidate.end;
+		chunks.push(text.slice(renderedUntil, span.start), replacement);
+		renderedUntil = span.end;
 		result.count++;
-		if (!result.kinds.includes(candidate.kind)) result.kinds.push(candidate.kind);
+		if (!result.kinds.includes(span.kind)) result.kinds.push(span.kind);
 	}
 	if (result.count) result.text = chunks.join("") + text.slice(renderedUntil);
 	return result;

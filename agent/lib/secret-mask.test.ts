@@ -155,6 +155,17 @@ test("a URL password cut at '&' by a field match stays fully masked", () => {
 	}
 });
 
+test("an exempt candidate neither extends nor suppresses an independent redaction", () => {
+	const suffix = ["Zq9", "Wx7Lk"].join("");
+	const url = ["postgresql://user:A&", suffix, "@host/db"].join("");
+	const exempt = scan(["connection_string", url].join(": "), [`^A&${suffix}$`]);
+	assert.ok(exempt.text.includes(suffix));
+	assert.ok(!scan(["connection_string", url].join(": "), [`^A&${suffix}$`], { mode: "outbound" }).text.includes(suffix));
+	const prefixAllowed = scan(["deploy.yaml", "3", ["command: db_password", url].join("=")].join(":"), ["^postgresql://user:A$"]);
+	assert.ok(prefixAllowed.count >= 1);
+	assert.ok(!prefixAllowed.text.includes(suffix));
+});
+
 test("grep location rescans stay linear across many result lines", () => {
 	const source = Array.from({ length: 20_000 }, (_, index) => `app.yaml:${index}:name: value-${index}`).join("\n");
 	const started = performance.now();
