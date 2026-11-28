@@ -371,12 +371,22 @@ function sourceFieldValue(text: string, index: number, field: string, value: str
 
 function connections(text: string, out: Candidate[]): void {
 	const fields = /(?<![\w$.-])(["']?)([A-Za-z_$][\w$.-]{0,255})\1[ \t]*([=:])[ \t]*(?:(["'])((?:\\.|(?!\4)[^\\\r\n])*)\4|([^\s"';,&]{8,}))/gd;
-	for (const match of text.matchAll(fields)) {
+	let rescannedLineEnd = -1;
+	for (let match = fields.exec(text); match; match = fields.exec(text)) {
 		const [, keyQuote, field, separator, valueQuote] = match;
-		if (!isSecretKey(field)) continue;
 		const group = valueQuote ? 5 : 6;
 		const value = match[group];
 		const [start, end] = match.indices![group]!;
+		// A grep location (`path:line[:column]:`) swallows the matched line into its bare value.
+		// Rescan from the line content so a credential field inside it is still judged.
+		// At most one rescan per line keeps the scan linear.
+		const location = !valueQuote && separator === ":" && match.index > rescannedLineEnd ? /^\d+:(?:\d+:)?/.exec(value) : null;
+		if (location) {
+			fields.lastIndex = start + location[0].length;
+			const lineEnd = text.indexOf("\n", start);
+			rescannedLineEnd = lineEnd < 0 ? text.length : lineEnd;
+		}
+		if (!isSecretKey(field)) continue;
 		// The bare-value capture excludes delimiters; retain that code-expression signal.
 		const terminated = text[end] === "," || (text[end] === ";" && !adoPassword(text, match.index, field, separator));
 		// A JS declaration's regex literal may contain quotes that truncate the capture.
