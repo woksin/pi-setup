@@ -315,7 +315,7 @@ function publicEndpoint(field: string, value: string): boolean {
 const GREP_SOURCE_LINE = /^\d+:(?:\d{1,4}:)?(?:(?:import|export|from|const|let|var|function|return|class|interface|type|enum|public|private|protected|internal|static|readonly|async|await|if|else|for|foreach|while|switch|case|try|catch|finally|throw|new|using|namespace|record|def|package|module|require|describe|test|it|expect|assert|void|string|int|bool)|[A-Za-z]+\(\)?)$/;
 
 function grepSourceLine(field: string, value: string): boolean {
-	return /\.(?:ts|tsx|js|mjs|cjs|cs|py|go|rs|java|kt|rb|sh|md|json|yaml|yml|toml)$/.test(field) && GREP_SOURCE_LINE.test(value);
+	return /\.(?:ts|tsx|js|mjs|cjs|cs|py|go|rs|java|kt|rb|sh)$/.test(field) && GREP_SOURCE_LINE.test(value);
 }
 
 function sourceLineReference(field: string, value: string): boolean {
@@ -386,7 +386,9 @@ function connections(text: string, out: Candidate[]): void {
 		// Do not infer prose or code from a bare prefix cut off by a quote or '&'.
 		const bareColon = separator === ":" && !keyQuote && !valueQuote && /^[\s,;]?$/.test(text[end] ?? "");
 		// Only a bare, unquoted, fully captured value can be a grep source line.
-		if (bareColon && grepSourceLine(field, value)) continue;
+		// grep prints `path:line:` with no whitespace; config files (yaml, json, …) never qualify.
+		const adjacent = match.indices![3]![1] === start;
+		if (bareColon && adjacent && grepSourceLine(field, value)) continue;
 		if (bareColon && (proseField(text, match.index, field, value) || sourceFieldValue(text, match.index, field, value))) continue;
 		connectionCandidate(text, field, [start, end], out);
 	}

@@ -153,6 +153,21 @@ test("grep source-line exemption needs a bare colon value with no call arguments
 	}
 });
 
+test("grep source-line exemption needs grep's adjacent colon and a code file", () => {
+	for (const [source, value] of [
+		[["db.password.yaml", " 42:Initialize()"].join(":"), "42:Initialize()"],
+		[["db.password.ts", " 42:Initialize()"].join(":"), "42:Initialize()"],
+		[["db.password.yaml", "42:Initialize()"].join(":"), "42:Initialize()"],
+		[["config.secret.json", "42:import"].join(":"), "42:import"],
+	] as const) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(value), source);
+		}
+	}
+});
+
 test("grep locations keep masking short and dotted bare values", () => {
 	for (const value of [["Ab12", "Cd"].join(""), ["Ab12", "Cd34"].join("."), ["abcd", "efgh"].join(""), ["db_password", ["Ab12", "Cd"].join("")].join("="), ["password", "X9Q="].join("")]) {
 		const source = ["secret.json", "42", value].join(":");
