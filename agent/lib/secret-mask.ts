@@ -551,6 +551,12 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 		const coarse = candidate.kind === "kube-data" && candidate.end - candidate.start > SECTION_LIMIT;
 		if (!coarse && protectedSpan && candidate.end > protectedSpan.start) continue;
 		if (candidate.end <= allowedUntil) continue;
+		// A candidate inside an accepted span cannot change it or exempt anything outside it.
+		const covering = spans.at(-1);
+		if (covering && candidate.start < covering.end && candidate.end <= covering.end) {
+			covering.coarse ||= coarse;
+			continue;
+		}
 		if (allowed.some(pattern => pattern.test(text.slice(candidate.start, candidate.end)))) {
 			allowedUntil = Math.max(allowedUntil, candidate.end);
 			continue;

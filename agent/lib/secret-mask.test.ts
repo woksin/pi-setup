@@ -166,6 +166,23 @@ test("an exempt candidate neither extends nor suppresses an independent redactio
 	assert.ok(!prefixAllowed.text.includes(suffix));
 });
 
+test("a grep-result field overlapping an oversized Secret masks the payload and keeps existing markers", () => {
+	const payload = "QQQQQ" + ["qB7vR3mL", "8kW2jN5z"].join("").repeat(9000);
+	const source = `app.yaml:1:password: 'qB7vR3mL8kW2jN5z{"apiVersion":"v1","kind":"Secret","data":{"n":"x'y","a":"[REDACTED:x]","fixture":"${payload}="}}`;
+	const result = scan(source, []);
+	assert.equal(result.count, 1);
+	assert.ok(!result.text.includes("QQQQQ"));
+	assert.ok(result.text.includes("[REDACTED:x]"));
+});
+
+test("nested Secret sections inside a redacted section stay fast with an allowlist", () => {
+	const inner = (n: number) => `{"kind":"Secret","data":{"f":"${"Ab12Cd34".repeat(n)}"}}`;
+	const source = `{"kind":"Secret","items":[${Array.from({ length: 24 }, () => inner(9000)).join(",")}]}`;
+	const started = performance.now();
+	scan(source, ["[a-z]+[0-9]+[A-Z]+[a-z]+[0-9]+Q"]);
+	assert.ok(performance.now() - started < 2_000);
+});
+
 test("grep location rescans stay linear across many result lines", () => {
 	const source = Array.from({ length: 20_000 }, (_, index) => `app.yaml:${index}:name: value-${index}`).join("\n");
 	const started = performance.now();
