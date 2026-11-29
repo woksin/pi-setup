@@ -29,7 +29,7 @@ async function setup(t: any, init = true, repo = REPO) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const output: string[] = [], errors: string[] = [], calls: any[] = [];
   const state = { pr: prFixture() as any, runs: [runFixture()] as any[], branchExists: init, head: BASE,
-    fetched: SHA, ancestor: false, conflict: false, dirty: false, onBranch: TRAIN, defaultBranch: 'main',
+    mergeHead: MERGE, fetched: SHA, ancestor: false, conflict: false, dirty: false, onBranch: TRAIN, defaultBranch: 'main',
     openPRs: [] as any[], failBefore: '', failAfter: '', closed: 0, comments: 0, merges: 0, aborts: 0,
     raw: [] as string[][], localBranches: {} as Record<string, string>, branchPR: true, unknownAncestor: false, checkedOut: true, trainPR: null as any, creates: 0, edits: 0, pushes: 0, remoteHead: '', candidates: {} as Record<string, number>, failCandidates: false, wtBranch: '' };
   const env = { HOME: root, USER: 'me', PI_TRAIN_DIR: join(root, 'store') };
@@ -49,7 +49,10 @@ async function setup(t: any, init = true, repo = REPO) {
       return ok();
     },
     'repo view': () => ok(JSON.stringify({ defaultBranchRef: { name: state.defaultBranch } })),
-    'pr view': () => ok(JSON.stringify(state.pr)),
+    'pr view': (args: string[]) => {
+      if (args[2] === '42') return state.trainPR ? ok(JSON.stringify(state.trainPR)) : bad('train PR not found');
+      return ok(JSON.stringify(state.pr));
+    },
     'pr list': (args: string[]) => {
       const matching = state.branchPR ? [{ number: 7 }] : [];
       const head = args[args.indexOf('--head') + 1];
@@ -66,7 +69,7 @@ async function setup(t: any, init = true, repo = REPO) {
     },
     'pr create': async (args: string[]) => {
       state.creates++;
-      state.trainPR = { number: 42, body: await readFile(args[args.indexOf('--body-file') + 1], 'utf8'),
+      state.trainPR = { number: 42, state: 'OPEN', body: await readFile(args[args.indexOf('--body-file') + 1], 'utf8'),
         labels: [{ name: args[args.indexOf('--label') + 1] }], comments: [] };
       return ok(`https://github.com/${repo}/pull/42\n`);
     },
@@ -110,7 +113,7 @@ async function setup(t: any, init = true, repo = REPO) {
     merge: (args: string[]) => {
       if (args[1] === '--abort') { state.aborts++; return ok(); }
       if (state.conflict) return bad('conflict');
-      state.merges++; state.head = MERGE; state.ancestor = true; return ok();
+      state.merges++; state.head = state.mergeHead; state.ancestor = true; return ok();
     },
     'for-each-ref': () => state.failCandidates ? bad('boom') : ok(Object.keys(state.candidates).map(name => `${name}\n`).join('')),
     'rev-list': (args: string[]) => args[1] === '--count' ? ok(`${state.candidates[args[2].split('..')[1]] ?? 0}\n`) : ok('0\t2\n'),
@@ -981,6 +984,57 @@ test('ship updates an existing train PR rather than creating and does not repeat
   await saveManifest(f.path, manifest); const comments = f.state.comments;
   assert.equal(await f.invoke('ship'), 0);
   assert.equal(f.state.comments, comments);
+});
+
+test('fold advances a shipped train with an open PR so ship can push the fix to the same PR', async t => {
+  const f = await readyToShip(t);
+  assert.equal(await f.invoke('ship'), 0, f.errors.join('\n'));
+  const branch = 'fix/train-ci', fixedHead = 'd'.repeat(40);
+  f.state.branchPR = false;
+  f.state.localBranches[branch] = 'e'.repeat(40);
+  f.state.ancestor = false;
+  f.state.mergeHead = fixedHead;
+  assert.equal(await f.invoke('fold', branch), 1, 'an unnamed shipped train is not selected implicitly');
+  assert.equal(await f.invoke('fold', branch, '--train', TRAIN), 0, f.errors.join('\n'));
+  const folded = await f.read();
+  assert.equal(folded.state, 'shipped');
+  assert.equal(folded.head, fixedHead);
+  assert.equal(folded.shippedHead, MERGE);
+  assert.equal(folded.pr, 42);
+  assert.match(f.output.at(-1)!, /run pi-train ship to update PR #42/);
+  assert.equal(f.state.pushes, 1);
+
+  await seedTier1(f, fixedHead);
+  assert.equal(await f.invoke('ship'), 0, f.errors.join('\n'));
+  assert.equal(f.state.pushes, 2);
+  assert.equal(f.state.remoteHead, fixedHead);
+  assert.equal(f.state.creates, 1);
+  const shipped = await f.read();
+  assert.equal(shipped.shippedHead, fixedHead);
+  assert.equal(shipped.pr, 42);
+});
+
+for (const state of ['MERGED', 'CLOSED']) {
+  test(`fold refuses a shipped train with a ${state} PR without changing the train or delivery`, async t => {
+    const f = await setup(t);
+    f.state.trainPR = { number: 42, state };
+    await saveManifest(f.path, { ...f.manifest, state: 'shipped', pr: 42, shippedHead: BASE });
+    const before = await f.read();
+    assert.equal(await f.invoke('fold', 'fix/widget', '--train', TRAIN), 1);
+    assert.match(f.errors.at(-1)!, state === 'MERGED' ? /#42.*merged.*pi-train sync-base/ : /#42.*closed.*start a new train/);
+    assert.deepEqual(await f.read(), before);
+    assert.equal(f.state.head, BASE);
+    assert.equal(f.state.pr.state, 'OPEN');
+  });
+}
+
+test('fold into an open train advances its head without a re-ship hint', async t => {
+  const f = await setup(t);
+  assert.equal(await f.invoke('fold', 'fix/widget'), 0, f.errors.join('\n'));
+  const folded = await f.read();
+  assert.equal(folded.state, 'open');
+  assert.equal(folded.head, MERGE);
+  assert.doesNotMatch(f.output.join('\n'), /run pi-train ship/);
 });
 
 test('ship checks PR body before pushing; Cratis check takes precedence over configured hook', async t => {

@@ -14,10 +14,26 @@ async function recordAlreadyMerged(operation) {
   throw new TrainError('PR is already merged (in-main)');
 }
 
+async function checkShippedPR(api, manifest) {
+  if (!manifest.pr) throw new TrainError('shipped train has no recorded PR; start a new train');
+  const { state } = await api.json(manifest.repo, ['pr', 'view', String(manifest.pr), '--json', 'state']);
+  if (state === 'OPEN') return;
+  const pr = `train PR #${manifest.pr}`;
+  if (state === 'MERGED') throw new TrainError(`${pr} is already merged; run pi-train sync-base on an open train or start a new train`);
+  if (state === 'CLOSED') throw new TrainError(`${pr} is closed; start a new train`);
+  throw new TrainError(`could not verify that ${pr} is open`);
+}
+
+async function checkFoldState(api, manifest, planned) {
+  if (manifest?.state === 'open') return;
+  if (planned || manifest?.state !== 'shipped') throw new TrainError('train is not open');
+  await checkShippedPR(api, manifest);
+}
+
 async function prepareOperation(ctx, api, request, selected) {
   const { options, repo, args, planned } = request;
   const manifest = await loadManifest(selected.path, selected.manifest.train);
-  if (manifest.state !== 'open') throw new TrainError('train is not open');
+  await checkFoldState(api, manifest, planned);
   const branch = args[0] ?? (await api.git(ctx.cwd, ['branch', '--show-current'])).stdout.trim();
   if (!branch) throw new TrainError(HELP, 2);
   const resolved = await resolveItem(api, manifest, branch);
@@ -30,11 +46,15 @@ async function prepareOperation(ctx, api, request, selected) {
 
 export async function foldTrain(ctx, api, request) {
   const { options, repo, args, planned } = request;
-  const selected = await selectTrain(ctx, repo, planned ? args[1] : options.train);
+  // A shipped train is only folded into when named explicitly, so implicit selection keeps picking the one open train.
+  const states = !planned && options.train ? ['open', 'shipped'] : ['open'];
+  const selected = await selectTrain(ctx, repo, planned ? args[1] : options.train, states);
   const perform = async () => {
     const operation = await prepareOperation(ctx, api, request, selected);
     if (operation.resolved.pr?.state === 'MERGED') await recordAlreadyMerged(operation);
     await applyFold(ctx, api, options, operation);
+    const { manifest } = operation;
+    if (!options.dryRun && manifest.state === 'shipped') ctx.out(`run pi-train ship to update PR #${manifest.pr}`);
   };
   if (options.dryRun) await perform();
   else await withManifestLock(selected.path, perform);
