@@ -1,12 +1,13 @@
 #!/bin/sh
-# Only search the pre-shim PATH; also exclude the shim's physical directory.
-search=$PI_PHASE_ORIGINAL_PATH
+# Only search the pre-shim PATH; the embedded fallback survives environment scrubbing.
+search=${PI_PHASE_ORIGINAL_PATH:-__PI_PHASE_FALLBACK_PATH__}
 real_dotnet=
 while :; do
     dir=${search%%:*}
     dir=${dir:-.}
     physical=$(CDPATH= cd -P -- "$dir" 2>/dev/null && pwd)
-    if [ "$physical" != "$PI_PHASE_SHIM_DIR" ] && [ -f "$dir/dotnet" ] && [ -x "$dir/dotnet" ]; then
+    if [ "$physical" != "$PI_PHASE_SHIM_DIR" ] && [ -f "$dir/dotnet" ] && [ -x "$dir/dotnet" ] &&
+        [ ! "$dir/dotnet" -ef "$0" ]; then
         real_dotnet=$dir/dotnet
         break
     fi

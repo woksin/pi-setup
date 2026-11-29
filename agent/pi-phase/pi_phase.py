@@ -2299,10 +2299,6 @@ def stop_phase_compiler_server(compiler_id, listing=None, kill=os.kill):
 
 
 def shim_environment(directory, cap):
-    shim = directory / "dotnet"
-    shim.write_bytes((ROOT / "dotnet-shim.sh").read_bytes())
-    shim.chmod(0o700)
-    (directory / "test-runner.py").write_bytes((ROOT / "dotnet-test-runner.py").read_bytes())
     env = scrubbed_environment()
     original_path = os.environ.get("PATH", os.defpath)
     inherited_shim = env.get("PI_PHASE_SHIM_DIR")
@@ -2310,6 +2306,11 @@ def shim_environment(directory, cap):
         # Nested phases must not select their parent's shim as the real dotnet.
         original_path = os.pathsep.join(part for part in original_path.split(os.pathsep)
                                         if os.path.realpath(part or ".") != inherited_shim)
+    shim = directory / "dotnet"
+    template = (ROOT / "dotnet-shim.sh").read_bytes()
+    shim.write_bytes(template.replace(b"__PI_PHASE_FALLBACK_PATH__", os.fsencode(shlex.quote(original_path)), 1))
+    shim.chmod(0o700)
+    (directory / "test-runner.py").write_bytes((ROOT / "dotnet-test-runner.py").read_bytes())
     env.update(PI_PHASE_ORIGINAL_PATH=original_path,
                PI_PHASE_SHIM_DIR=str(directory.resolve()), PI_PHASE_MSBUILD_MAX_CPU=str(cap),
                PI_PHASE_PYTHON=sys.executable)
