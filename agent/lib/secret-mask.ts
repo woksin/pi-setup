@@ -312,7 +312,7 @@ function publicEndpoint(field: string, value: string): boolean {
 }
 
 // grep -n / rg --column output: <file>:<line>:[<column>:] followed by only a keyword or an empty letters-only call.
-const GREP_SOURCE_LINE = /^\d+:(?:\d{1,4}:)?(?:(?:import|export|from|const|let|var|function|return|class|interface|type|enum|public|private|protected|internal|static|readonly|async|await|if|else|for|foreach|while|switch|case|try|catch|finally|throw|new|using|namespace|record|def|package|module|require|describe|test|it|expect|assert|void|string|int|bool)|[A-Za-z]+\(\)?)$/;
+const GREP_SOURCE_LINE = /^\d+:(?:\d{1,4}:)?(?:(?:import|export|from|const|let|var|function|return|class|interface|type|enum|public|private|protected|internal|static|readonly|async|await|if|else|for|foreach|while|switch|case|try|catch|finally|throw|new|using|namespace|record|def|package|module|require|describe|test|it|expect|assert|void|string|int|bool)|[A-Za-z]+\(\))$/;
 
 function grepSourceLine(field: string, value: string): boolean {
 	return /\.(?:ts|tsx|js|mjs|cjs|cs|py|go|rs|java|kt|rb|sh)$/.test(field) && GREP_SOURCE_LINE.test(value);
@@ -372,24 +372,13 @@ function sourceFieldValue(text: string, index: number, field: string, value: str
 const CONNECTION_FIELDS = /(?<![\w$.-])(["']?)([A-Za-z_$][\w$.-]{0,255})\1[ \t]*([=:])[ \t]*(?:(["'])((?:\\.|(?!\4)[^\\\r\n])*)\4|([^\s"';,&]{8,}))/gd;
 
 function connections(text: string, out: Candidate[]): void {
-	const fields = new RegExp(CONNECTION_FIELDS);
-	let rescannedLineEnd = -1;
-	for (const match of text.matchAll(fields)) {
-		judgeField(text, match, out);
-		// A grep location (`path:line[:column]:`) swallows the matched line into its bare value.
-		// Also judge the fields inside that line content, without moving the main scan.
-		// At most one rescan per line keeps the scan linear.
-		const [, , , separator, valueQuote] = match;
-		if (valueQuote || separator !== ":" || match.index <= rescannedLineEnd) continue;
-		const [start] = match.indices![6]!;
-		const location = /^\d+:(?:\d+:)?/.exec(match[6]);
-		if (!location) continue;
-		const lineEnd = text.indexOf("\n", start);
-		rescannedLineEnd = lineEnd < 0 ? text.length : lineEnd;
-		const inner = new RegExp(CONNECTION_FIELDS);
-		inner.lastIndex = start + location[0].length;
-		for (let nested = inner.exec(text); nested && nested.index < rescannedLineEnd; nested = inner.exec(text)) judgeField(text, nested, out);
-	}
+	for (const match of text.matchAll(new RegExp(CONNECTION_FIELDS))) judgeField(text, match, out);
+}
+
+function declarationAt(text: string, index: number): boolean {
+	const declaration = /(?<=\b(?:const|let|var)[ \t]+)/y;
+	declaration.lastIndex = index;
+	return declaration.test(text);
 }
 
 function judgeField(text: string, match: RegExpMatchArray, out: Candidate[]): void {
@@ -403,7 +392,7 @@ function judgeField(text: string, match: RegExpMatchArray, out: Candidate[]): vo
 	const terminated = text[end] === "," || (text[end] === ";" && !adoPassword(text, index, field, separator));
 	// A JS declaration's regex literal may contain quotes that truncate the capture.
 	const regexLiteral = !valueQuote && value.startsWith("/")
-		&& /\b(?:const|let|var)[ \t]+$/.test(text.slice(text.lastIndexOf("\n", index) + 1, index));
+		&& declarationAt(text, index);
 	if (value.length < 8 || regexLiteral || !secretValue(value, !!valueQuote, terminated)) return;
 	// Do not infer prose or code from a bare prefix cut off by a quote or '&'.
 	const bareColon = separator === ":" && !keyQuote && !valueQuote && /^[\s,;]?$/.test(text[end] ?? "");
@@ -511,16 +500,7 @@ function outboundMarkers(text: string, mode: ScanOptions["mode"]): Candidate[] {
 	}));
 }
 
-export function scan(text: string, allowlist: readonly string[] = [], options: ScanOptions = {}): Scan {
-	const result: Scan = { text, kinds: [], count: 0, skipped: false };
-	if (options.diagnostics) result.findings = [];
-	// Context-sensitive sections can exceed any fixed chunk overlap; withhold the whole part.
-	if (Buffer.byteLength(text, "utf8") > MAX_BYTES) return {
-		...result, text: WITHHELD_NOTICE, kinds: [WITHHELD_KIND], skipped: true,
-	};
-	const out = outboundMarkers(text, options.mode);
-	const protectedSpans = options.mode === "outbound" ? []
-		: [...text.matchAll(/\[REDACTED:[A-Za-z0-9-]{1,64}\]/g)].map(m => ({ start: m.index, end: m.index + m[0].length }));
+function collect(text: string, out: Candidate[]): void {
 	privateKeys(text, out);
 	for (const [kind, pattern] of TOKEN_PATTERNS) {
 		for (const match of text.matchAll(pattern)) {
@@ -537,6 +517,81 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 	values(text, /(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/:@]+:)([^\s@/"]{3,})@/gi, "url-credentials", out);
 	connections(text, out);
 	envAssignments(text, out);
+}
+
+// Two readings of a record prefix: the shortest path before a line location (also context lines and
+// single-file `line:`), and the path up to its first colon (also `-H` without line numbers, and paths
+// containing `-digits-`). Paths may contain spaces. NUL record separators (-z/-Z) become newlines.
+const GREP_PREFIXES = [
+	/(?:(?:[A-Za-z]:[\\/])?[^:\0\r\n]+?[:-])?\d+[:-](?:\d+[:-])?/y,
+	/(?:[A-Za-z]:[\\/])?[^:\0\r\n]+:(?:\d+[:-](?:\d+[:-])?)?/y,
+];
+
+interface ContentView { text: string; starts: number[]; sources: number[] }
+
+// The record contents with their prefixes removed, so indentation is the content's own. `starts[i]` is where
+// record i begins in the view and `sources[i]` where that content begins in the original text.
+export function grepContentViews(text: string): ContentView[] {
+	const views: ContentView[] = [];
+	for (const prefix of GREP_PREFIXES) {
+		const parts: string[] = [], starts: number[] = [], sources: number[] = [];
+		const boundary = /[\n\0]/g;
+		let changed = false, length = 0;
+		for (let record = 0; record <= text.length;) {
+			prefix.lastIndex = record;
+			const location = prefix.exec(text);
+			const content = location ? record + location[0].length : record;
+			if (location) changed = true;
+			boundary.lastIndex = content;
+			const next = boundary.exec(text);
+			const end = next ? next.index : text.length;
+			starts.push(length);
+			sources.push(content);
+			parts.push(text.slice(content, end));
+			length += end - content;
+			if (!next) break;
+			parts.push("\n");
+			length++;
+			if (next[0] === "\0") changed = true;
+			record = end + 1;
+		}
+		if (changed) views.push({ text: parts.join(""), starts, sources });
+	}
+	return views;
+}
+
+function viewCandidates(view: ContentView, out: Candidate[]): void {
+	const found: Candidate[] = [];
+	collect(view.text, found);
+	// Positions map back within their record; an end is mapped from its last character.
+	const source = (position: number): number => {
+		let low = 0, high = view.starts.length - 1;
+		while (low < high) {
+			const middle = (low + high + 1) >> 1;
+			if (view.starts[middle] <= position) low = middle; else high = middle - 1;
+		}
+		return view.sources[low] + position - view.starts[low];
+	};
+	for (const candidate of found) {
+		if (candidate.end <= candidate.start) continue;
+		out.push({ ...candidate, start: source(candidate.start), end: source(candidate.end - 1) + 1 });
+	}
+}
+
+export function scan(text: string, allowlist: readonly string[] = [], options: ScanOptions = {}): Scan {
+	const result: Scan = { text, kinds: [], count: 0, skipped: false };
+	if (options.diagnostics) result.findings = [];
+	// Context-sensitive sections can exceed any fixed chunk overlap; withhold the whole part.
+	if (Buffer.byteLength(text, "utf8") > MAX_BYTES) return {
+		...result, text: WITHHELD_NOTICE, kinds: [WITHHELD_KIND], skipped: true,
+	};
+	const out = outboundMarkers(text, options.mode);
+	const protectedSpans = options.mode === "outbound" ? []
+		: [...text.matchAll(/\[REDACTED:[A-Za-z0-9-]{1,64}\]/g)].map(m => ({ start: m.index, end: m.index + m[0].length }));
+	collect(text, out);
+	// grep/rg records put `path:line:` (or context `path-line-`) before the content, which hides the
+	// content's own fields. Also scan the record contents without those prefixes.
+	for (const view of grepContentViews(text)) viewCandidates(view, out);
 	const allowed: RegExp[] = [];
 	for (const pattern of options.mode === "outbound" ? [] : allowlist) { try { allowed.push(new RegExp(pattern)); } catch { /* invalid exemptions do not allow anything */ } }
 	// Prefer the whole containing value, then the more specific earlier recognizer on ties.
@@ -576,7 +631,7 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 		}
 		const marker = `[REDACTED:${span.kind}]`;
 		// Existing markers inside a large section must not exempt its OTHER raw values.
-		const replacement = span.coarse ? text.slice(span.start, span.end).split(/(\[REDACTED:[A-Za-z0-9-]{1,64}\])/g)
+		const replacement = span.coarse && options.mode !== "outbound" ? text.slice(span.start, span.end).split(/(\[REDACTED:[A-Za-z0-9-]{1,64}\])/g)
 			.map((part, index) => index % 2 ? part : part ? marker : "").join("") : marker;
 		chunks.push(text.slice(renderedUntil, span.start), replacement);
 		renderedUntil = span.end;
