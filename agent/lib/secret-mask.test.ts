@@ -205,6 +205,8 @@ test("credential fields in grep and rg record shapes stay masked", () => {
 			const result = scan(source, [], { mode });
 			assert.ok(result.count >= 1, source);
 			assert.ok(!result.text.includes(secret), source);
+			// No fragment of the value survives a partial redaction.
+			assert.ok(!result.text.includes(secret.slice(0, 3)) && !result.text.includes(secret.slice(-3)), source);
 		}
 	}
 });
