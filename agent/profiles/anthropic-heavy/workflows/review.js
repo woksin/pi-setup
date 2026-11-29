@@ -371,15 +371,16 @@ const nextStep = passed =>
       ? 'Not passed at the round cap. Make a structural fix for the whole class of issue or ask the user; do not loop.'
       : `Fix the blocking findings, commit, then rerun with headSha: <new full HEAD SHA>, since: ${input.headSha ?? '<HEAD SHA reviewed now>'}, prior: <blocking list>, round: ${round + 1}.`
 // Slim receipt: only the provenance-verified fields. Session, timestamps and counts are not carried.
+const slimEffective = run => (Array.isArray(run?.effective) ? run.effective.slice(0, 2).map(model => shown(model, 40)) : [])
+const slimProvenance = run => (run?.provenance === 'unavailable (pre-update session)' ? { provenance: run.provenance } : {})
 const slimRun = run => ({
   label: shown(run?.label, 40), agentType: shown(run?.agentType, 20), expected: shown(run?.expected, 40),
-  effective: Array.isArray(run?.effective) ? run.effective.slice(0, 2).map(model => shown(model, 40)) : [], ok: run?.ok === true,
-  ...(run?.provenance === 'unavailable (pre-update session)' ? { provenance: run.provenance } : {}),
+  effective: slimEffective(run), ok: run?.ok === true,
+  ...slimProvenance(run),
 })
 const runLine = run => `${shown(run?.label, 40) || 'invalid record'}: ${run?.ok === true ? 'ok' : 'INCOMPLETE'}`
 const RUNS_MAX = 6
-// Put the brief verdict before anything that might be clipped by the host notification.
-const buildResult = r => {
+const resultHeader = r => {
   const out = { mode: r.mode, round, passed: r.passed, complete: r.complete, blockingCount: r.blockingCount, unverifiedCount: r.unverifiedCount,
     next: r.next, rejectedCount: r.rejectedCount ?? 0 }
   if (r.repaired) { out.repaired = true; out.repairAttempt = r.repairAttempt }
@@ -387,27 +388,35 @@ const buildResult = r => {
   if (r.cached !== undefined) out.cached = r.cached
   if (r.reviewedBy) out.reviewedBy = shown(r.reviewedBy, 40)
   if (r.reviewCacheKey) out.reviewCacheKey = r.reviewCacheKey
-  if (r.passed) {
-    const runs = r.reviewers.slice(0, RUNS_MAX)
-    out.runtimeCallCount = runs.length
-    out.reviewers = runs.map(slimRun)
-    out.blocking = []
-    out.unverified = []
-    out.incomplete = []
-    out.coverageNotes = lines(r.coverageNotes, 3, 150)
-    out.advisory = advisoryLines(r.advisory, 4, 110)
-    out.preExistingSecurity = lines(r.preExisting, 3, 110)
-    out.summaries = r.summaries.slice(0, 3).map(s => ({ by: shown(s.by, 30), summary: shown(s.summary, 70) }))
-  } else {
-    if (r.error) out.error = r.error
-    if (r.blockingCount || r.unverifiedCount) out.summary = [...r.blocking, ...r.unverified].map(blockerLine).join('\n')
-    out.incomplete = lines(r.incomplete, 4, 170)
-    out.reviewers = capped(r.reviewers, RUNS_MAX, runLine, k => `…${k} more runs`)
-    out.advisory = advisoryLines(r.advisory, 2, 100)
-    out.preExistingSecurity = lines(r.preExisting, 1, 100)
-    out.blocking = r.blocking.map(findingDetails)
-    out.unverified = r.unverified.map(findingDetails)
-  }
+  return out
+}
+const passedResult = (out, r) => {
+  const runs = r.reviewers.slice(0, RUNS_MAX)
+  out.runtimeCallCount = runs.length
+  out.reviewers = runs.map(slimRun)
+  out.blocking = []
+  out.unverified = []
+  out.incomplete = []
+  out.coverageNotes = lines(r.coverageNotes, 3, 150)
+  out.advisory = advisoryLines(r.advisory, 4, 110)
+  out.preExistingSecurity = lines(r.preExisting, 3, 110)
+  out.summaries = r.summaries.slice(0, 3).map(s => ({ by: shown(s.by, 30), summary: shown(s.summary, 70) }))
+}
+const failedResult = (out, r) => {
+  if (r.error) out.error = r.error
+  if (r.blockingCount || r.unverifiedCount) out.summary = [...r.blocking, ...r.unverified].map(blockerLine).join('\n')
+  out.incomplete = lines(r.incomplete, 4, 170)
+  out.reviewers = capped(r.reviewers, RUNS_MAX, runLine, k => `…${k} more runs`)
+  out.advisory = advisoryLines(r.advisory, 2, 100)
+  out.preExistingSecurity = lines(r.preExisting, 1, 100)
+  out.blocking = r.blocking.map(findingDetails)
+  out.unverified = r.unverified.map(findingDetails)
+}
+// Put the brief verdict before anything that might be clipped by the host notification.
+const buildResult = r => {
+  const out = resultHeader(r)
+  if (r.passed) passedResult(out, r)
+  else failedResult(out, r)
   return out
 }
 
@@ -426,42 +435,51 @@ const repairDigest = evidence => 'review-repair-v1:' + fingerprint(JSON.stringif
   advisory: evidence.advisory, coverageNotes: evidence.coverageNotes, preExisting: evidence.preExisting }))
 const repairLinesOk = (value, cap, width) => Array.isArray(value) && value.length <= cap &&
   value.every(item => typeof item === 'string' && item.length <= width + 1 && shown(item, width) === item)
+const repairRunOk = (run, allowed) => receiptRoleOk(run) && receiptModelOk(run) && !Object.hasOwn(run, 'provenance') && allowed.has(run.label)
 const repairRunsOk = (runs, missing, lanes) => {
   if (!Array.isArray(runs) || runs.length > RUNS_MAX) return false
   const labels = new Set(runs.map(run => run?.label))
   const kept = lanes.filter(lane => !missing.includes(lane.key))
   const allowed = new Set(kept.flatMap(laneLabels))
-  return labels.size === runs.length && kept.every(lane => labels.has(`review:${lane.key}`)) &&
-    runs.every(run => receiptRoleOk(run) && receiptModelOk(run) && !Object.hasOwn(run, 'provenance') && allowed.has(run.label))
+  return labels.size === runs.length && kept.every(lane => labels.has(`review:${lane.key}`)) && runs.every(run => repairRunOk(run, allowed))
 }
+const repairIdentityOk = r => r.passed === false && r.complete === false && r.blockingCount === 0 && r.unverifiedCount === 0 &&
+  r.mode === (deep ? 'deep' : 'full') && r.round === round
+const repairMissingOk = (e, lanes) => {
+  const keys = new Set(lanes.map(lane => lane.key))
+  return Array.isArray(e.missing) && e.missing.length > 0 && e.missing.length < lanes.length &&
+    new Set(e.missing).size === e.missing.length && e.missing.every(key => typeof key === 'string' && keys.has(key))
+}
+const repairHeaderOk = e => e.v === 1 && typeof e.key === 'string' && Number.isInteger(e.attempt) && e.attempt >= 1 && e.attempt <= 2 &&
+  e.round === round
+const repairBoundedOk = e => repairLinesOk(e.advisory, 3, 90) && repairLinesOk(e.coverageNotes, 3, 120) && repairLinesOk(e.preExisting, 3, 100)
+const repairEvidenceOk = (e, lanes) => repairHeaderOk(e) && repairMissingOk(e, lanes) && repairRunsOk(e.completed, e.missing, lanes) && repairBoundedOk(e)
 const repairProblems = (r, lanes) => {
   const errors = []
   const e = r.repair
-  if (r.passed !== false || r.complete !== false || r.blockingCount !== 0 || r.unverifiedCount !== 0 ||
-      r.mode !== (deep ? 'deep' : 'full') || r.round !== round) errors.push('repair requires a coverage-incomplete result from this mode and round.')
+  if (!repairIdentityOk(r)) errors.push('repair requires a coverage-incomplete result from this mode and round.')
   if (!plainObject(e)) return [...errors, 'repair evidence is missing.']
   if (Number.isInteger(e.attempt) && e.attempt > 2) errors.push('Repair attempt cap reached; ask the user rather than retry again.')
-  const keys = new Set(lanes.map(lane => lane.key))
-  const missingOk = Array.isArray(e.missing) && e.missing.length > 0 && e.missing.length < lanes.length &&
-    new Set(e.missing).size === e.missing.length && e.missing.every(key => typeof key === 'string' && keys.has(key))
-  if (e.v !== 1 || typeof e.key !== 'string' || !Number.isInteger(e.attempt) || e.attempt < 1 || e.attempt > 2 ||
-      e.round !== round || !missingOk || !repairRunsOk(e.completed, e.missing, lanes) ||
-      !repairLinesOk(e.advisory, 3, 90) || !repairLinesOk(e.coverageNotes, 3, 120) || !repairLinesOk(e.preExisting, 3, 100)) {
-    errors.push('repair evidence has invalid partitions, receipts or bounded fields.')
-  }
+  if (!repairEvidenceOk(e, lanes)) errors.push('repair evidence has invalid partitions, receipts or bounded fields.')
   if (e.key !== repairDigest(e)) errors.push('repair evidence does not match this review identity or was altered')
   return errors
 }
-const buildRepair = (lanes, completedKeys, preserved, notes) => {
+const laneCompleted = (lane, labels, runs, completedKeys) =>
+  completedKeys.has(lane.key) && runs.some(run => run.label === labels[0]) && runs.every(reusableRun)
+const partitionLanes = (lanes, completedKeys, preserved) => {
   const completed = [...preserved]
   const missing = []
   for (const lane of lanes) {
     const labels = laneLabels(lane)
     if (preserved.some(run => run.label === labels[0])) continue
     const runs = runtimeReviewers().filter(run => labels.includes(run.label))
-    if (completedKeys.has(lane.key) && runs.some(run => run.label === labels[0]) && runs.every(reusableRun)) completed.push(...runs.map(slimRun))
+    if (laneCompleted(lane, labels, runs, completedKeys)) completed.push(...runs.map(slimRun))
     else missing.push(lane.key)
   }
+  return { completed, missing }
+}
+const buildRepair = (lanes, completedKeys, preserved, notes) => {
+  const { completed, missing } = partitionLanes(lanes, completedKeys, preserved)
   const attempt = repairing ? input.repair.repair.attempt + 1 : 1
   if (missing.length === 0 || missing.length === lanes.length || attempt > 2) return undefined
   const evidence = { v: 1, attempt, round,
@@ -469,6 +487,12 @@ const buildRepair = (lanes, completedKeys, preserved, notes) => {
     advisory: advisoryLines(notes.advisory, 3, 90, 2), coverageNotes: lines(notes.coverageNotes, 3, 120).slice(0, 3),
     preExisting: lines(notes.preExisting, 3, 100).slice(0, 3) }
   return { v: evidence.v, key: repairDigest(evidence), ...evidence }
+}
+const runProblem = run => {
+  if (!receiptRoleOk(run)) return 'Cached review: no runtime model record (invalid reviewer role or status)'
+  if (receiptModelOk(run)) return undefined
+  const models = Array.isArray(run.effective) ? run.effective.map(model => shown(String(model), 40)).join(', ') : ''
+  return `Cached review: ${run.label} ran on ${models || 'no runtime model record'}, not ${AGENT_MODELS[run.agentType]}`
 }
 const receiptProblems = receipt => {
   const runs = Array.isArray(receipt.reviewers) ? receipt.reviewers : []
@@ -479,11 +503,8 @@ const receiptProblems = receipt => {
     problems.push('Cached review: no runtime model record (incomplete reviewer/verifier coverage)')
   }
   for (const run of runs) {
-    if (!receiptRoleOk(run)) problems.push('Cached review: no runtime model record (invalid reviewer role or status)')
-    else if (!receiptModelOk(run)) {
-      const models = Array.isArray(run.effective) ? run.effective.map(model => shown(String(model), 40)).join(', ') : ''
-      problems.push(`Cached review: ${run.label} ran on ${models || 'no runtime model record'}, not ${AGENT_MODELS[run.agentType]}`)
-    }
+    const problem = runProblem(run)
+    if (problem) problems.push(problem)
   }
   return problems
 }
@@ -790,18 +811,21 @@ const notes = {
   coverageNotes: [...earlier.coverageNotes, ...coverageNotes],
   preExisting: [...earlier.preExisting, ...preExisting(advisory)],
 }
-const repair = !passed && confirmed.length === 0 && unverified.length === 0 && runtimeProblems.length === 0 &&
-  input.headSha && input.baseSha && !since && !prior ? buildRepair(LANES, completedKeys, preserved, notes) : undefined
-const reusable = !repairing && passed && !since && !prior && input.headSha && input.baseSha && runtimeReviewers().every(reusableRun)
+const scoped = input.headSha && input.baseSha && !since && !prior
+const noFindings = confirmed.length === 0 && unverified.length === 0
+const repair = !passed && noFindings && runtimeProblems.length === 0 && scoped ? buildRepair(LANES, completedKeys, preserved, notes) : undefined
+const reusable = !repairing && passed && scoped && runtimeReviewers().every(reusableRun)
+const finalNext = () => {
+  if (runtimeProblems.length) return runtimeNext
+  if (repair) return `Incomplete: rerun with the same args plus repair: <this result> to retry only: ${repair.missing.join(', ')}. Do not use since/prior for this.`
+  if (repairing && !passed && !complete && noFindings) return 'Still incomplete after the last repair attempt (cap 2); ask the user rather than retry again.'
+  return nextStep(passed)
+}
 const verdict = buildResult({
   mode: deep ? 'deep' : 'full', passed, ...(reusable ? { reviewCacheKey: cacheKey } : {}), complete, incomplete, ...notes, reviewers,
   ...(repairing ? { repaired: true, repairAttempt: input.repair.repair.attempt } : {}), ...(repair ? { repair } : {}),
   blockingCount: confirmed.length, unverifiedCount: unverified.length, summaries,
   blocking: confirmed, unverified, rejectedCount: rejected.length,
-  next: runtimeProblems.length ? runtimeNext : repair
-    ? `Incomplete: rerun with the same args plus repair: <this result> to retry only: ${repair.missing.join(', ')}. Do not use since/prior for this.`
-    : repairing && !passed && !complete && confirmed.length === 0 && unverified.length === 0
-      ? 'Still incomplete after the last repair attempt (cap 2); ask the user rather than retry again.'
-      : nextStep(passed),
+  next: finalNext(),
 })
 return verdict
