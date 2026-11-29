@@ -46,7 +46,8 @@ async function prepareOperation(ctx, api, request, selected) {
 
 export async function foldTrain(ctx, api, request) {
   const { options, repo, args, planned } = request;
-  const states = planned ? ['open'] : ['open', 'shipped'];
+  // A shipped train is only folded into when named explicitly, so implicit selection keeps picking the one open train.
+  const states = !planned && options.train ? ['open', 'shipped'] : ['open'];
   const selected = await selectTrain(ctx, repo, planned ? args[1] : options.train, states);
   const perform = async () => {
     const operation = await prepareOperation(ctx, api, request, selected);

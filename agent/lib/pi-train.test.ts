@@ -994,7 +994,8 @@ test('fold advances a shipped train with an open PR so ship can push the fix to 
   f.state.localBranches[branch] = 'e'.repeat(40);
   f.state.ancestor = false;
   f.state.mergeHead = fixedHead;
-  assert.equal(await f.invoke('fold', branch), 0, f.errors.join('\n'));
+  assert.equal(await f.invoke('fold', branch), 1, 'an unnamed shipped train is not selected implicitly');
+  assert.equal(await f.invoke('fold', branch, '--train', TRAIN), 0, f.errors.join('\n'));
   const folded = await f.read();
   assert.equal(folded.state, 'shipped');
   assert.equal(folded.head, fixedHead);
