@@ -106,7 +106,8 @@ const DESCRIPTION = [
 	"After ask, end your turn: the answer arrives as a woken follow-up. Do not poll.",
 	"record_answer only with the user's exact words typed in THIS session's chat. Never paraphrase and never relay.",
 	"Actions: ask, list (default: open items here; all:true for every repo; project filter), get (format record for a decision record),",
-	"search, update (own open items; links on any), comment, withdraw, supersede, close (own answered/decided/fyi items), record_answer.",
+	"search, update (own open items; links on any), comment, withdraw, supersede (asker only), close (answered/decided/fyi items), record_answer.",
+	"You may withdraw another session's item with a reason or close it with a note only if neither the asker's session nor their lane is live.",
 	"Subagents can only list, get and search.",
 ].join(" ");
 
@@ -168,15 +169,16 @@ export function createQuestionsExtension(opts: Options = {}) {
 			}
 		}
 
+		function liveSessions(now: number): LiveSession[] {
+			return readSessions(home).filter(s => liveness(s, s.mtimeMs, now));
+		}
+
 		function entriesFor(orphanOk: boolean): { entries: Entry[]; items: Item[]; me: Who } {
 			beat(); // External lane mappings take effect on every delivery pass.
 			const me = whoOf(identity(latest));
 			const { items } = listItems(home);
 			const now = clock();
-			const live: LiveSession[] = readSessions(home)
-				.filter(s => liveness(s, s.mtimeMs, now))
-				.map(s => ({ sessionId: s.sessionId, lane: s.lane }));
-			const entries = pending(items, me, live, receiptNames(home), now, { orphanOk, receiptName });
+			const entries = pending(items, me, liveSessions(now), receiptNames(home), now, { orphanOk, receiptName });
 			return { entries, items, me };
 		}
 
@@ -305,6 +307,8 @@ export function createQuestionsExtension(opts: Options = {}) {
 
 		const asUser = (me: { sessionId: string; lane?: string }): Actor => ({ kind: "user", sessionId: me.sessionId, lane: me.lane, name: userName(env) });
 		const asAgent = (me: { sessionId: string; lane?: string }): Actor => ({ kind: "agent", sessionId: me.sessionId, lane: me.lane });
+		const canAdopt = (action: "withdraw" | "supersede" | "close", item: Item, now: number) =>
+			action !== "supersede" && !liveSessions(now).some(s => isOwn(item, s));
 
 		pi.registerTool({
 			name: "user_questions",
@@ -397,13 +401,18 @@ export function createQuestionsExtension(opts: Options = {}) {
 					case "close": {
 						const id = need(params.id, "id");
 						const item = actions.getItem(home, id);
-						if (!own(item)) throw new Error(`${item.id} was asked by another session; only its asker (same session or lane) can ${action} it.`);
-						if (action === "withdraw") return one(actions.withdrawItem(home, id, asAgent(me), need(params.reason, "reason"), now), `Withdrew ${item.id}.`);
+						const adopted = !own(item);
+						if (adopted && !canAdopt(action, item, now)) {
+							throw new Error(`${item.id} was asked by another session; only its asker (same session or lane) can ${action} it.`);
+						}
+						const adoptionPrefix = adopted ? "adopted (asker session ended): " : "";
+						if (action === "withdraw") return one(actions.withdrawItem(home, id, asAgent(me), adoptionPrefix + need(params.reason, "reason"), now), `Withdrew ${item.id}.`);
 						if (action === "supersede") return one(actions.supersedeItem(home, id, asAgent(me), need(params.by, "by"), now), `Superseded ${item.id}.`);
 						if (item.status !== "answered" && item.status !== "decided" && item.kind !== "fyi") {
 							throw new Error(`${item.id} is ${item.status}: close applies to answered or decided items, or fyi. Use withdraw if it is no longer needed.`);
 						}
-						return one(actions.closeItem(home, id, asAgent(me), params.note, now), `Closed ${item.id}.`);
+						const note = adopted ? adoptionPrefix + need(params.note, "note") : params.note;
+						return one(actions.closeItem(home, id, asAgent(me), note, now), `Closed ${item.id}.`);
 					}
 					case "record_answer": {
 						const id = need(params.id, "id");
