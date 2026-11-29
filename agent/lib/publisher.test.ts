@@ -701,12 +701,12 @@ const createPr = { kind: "pr-create", repo: base.repo, title: "Proposed change",
 const prUrl = "https://github.com/owner/repo/pull/39";
 
 for (const [scenario, listOutput, listExit, note] of [
-	["matched", JSON.stringify([{ url: prUrl }]), 0, undefined],
-	["no match", "[]", 0, /no open pull request found for feature\/change/],
-	["lookup error", "", 1, /reconcile failed, check before retrying/],
-	["invalid JSON", "not JSON", 0, /reconcile failed, check before retrying/],
-	["invalid URL", JSON.stringify([{ url: `${prUrl}?secret=private-value` }]), 0, /reconcile failed, check before retrying/],
-] as const) test(`failed PR create with a head: ${scenario}`, async () => {
+	["matched", JSON.stringify([{ url: prUrl }]), 0, `an open pull request exists for the head (${prUrl}); check it before retrying`],
+	["no match", "[]", 0, "no open pull request found for the head"],
+	["lookup error", "", 1, "reconcile failed, check before retrying"],
+	["invalid JSON", "not JSON", 0, "reconcile failed, check before retrying"],
+	["invalid URL", JSON.stringify([{ url: `${prUrl}?secret=private-value` }]), 0, "reconcile failed, check before retrying"],
+] as const) test(`failed PR create with a head stays failed after lookup: ${scenario}`, async () => {
 	const calls: string[][] = [];
 	const mocks = adapters((_executable, argv) => {
 		calls.push(argv);
@@ -716,23 +716,16 @@ for (const [scenario, listOutput, listExit, note] of [
 				child.stderr.write("gh: Lookup diagnostic");
 				child.finish(listExit);
 			} else {
-				child.stdout.write(`${prUrl}\n`);
 				child.stderr.write("gh: Could not add reviewer (HTTP 422)\nReflected body\n/home/scanner-fixture/private-value");
 				child.finish(1);
 			}
 		}); return child;
 	});
 	const outcome = await publish({ ...createPr, head: "feature/change", reviewers: ["writer"] }, safeContext, mocks);
-	code(outcome, note ? "gh-failed" : "published", outcome.detail);
-	if (note) {
-		assert.match(outcome.detail!, note);
-		assert.ok(!outcome.detail!.includes(prUrl));
-	} else {
-		assert.ok(outcome.detail!.includes(prUrl));
-		assert.match(outcome.detail!, /verify labels\/assignees\/reviewers/);
-	}
+	code(outcome, "gh-failed");
+	assert.ok(outcome.detail?.endsWith(`; ${note}`));
 	assert.match(outcome.detail!, /exit=1.*status=422.*Could not add reviewer/);
-	assert.doesNotMatch(outcome.detail!, /Reflected body|Lookup diagnostic/);
+	assert.doesNotMatch(outcome.detail!, /feature\/change|Proposed change|Reflected body|Lookup diagnostic/);
 	assert.deepEqual(calls[0].slice(0, 2), ["pr", "create"]);
 	assert.deepEqual(calls.slice(1), [["pr", "list", "--repo", base.repo, "--head", "feature/change", "--state", "open", "--json", "url", "--limit", "1"]]);
 });
@@ -742,6 +735,7 @@ test("failed PR create because a PR already exists is not reported as created", 
 	const mocks = adapters((_executable, argv) => {
 		calls.push(argv);
 		const child = new Child(); queueMicrotask(() => {
+			child.stdout.write(`${prUrl}\n`);
 			child.stderr.write(`a pull request for branch "feature/change" into branch "main" already exists:\n${prUrl}\n`);
 			child.finish(1);
 		}); return child;
@@ -752,22 +746,41 @@ test("failed PR create because a PR already exists is not reported as created", 
 	assert.equal(calls.length, 1);
 });
 
-for (const [scenario, stdout, exit, kind, expected, hasUrl] of [
-	["URL without a head", `Created pull request:\n${prUrl}\n`, 1, "pr-create", "published", true],
-	["no URL without a head", "Creating pull request", 1, "pr-create", "gh-failed", false],
-	["URL with a suffix", `${prUrl}/extra`, 1, "pr-create", "gh-failed", false],
-	["URL for a different host", prUrl.replace("github.com", "other.example.com"), 1, "pr-create", "gh-failed", false],
-	["successful create", prUrl, 0, "pr-create", "published", false],
-	["non-PR create failure", prUrl, 1, "issue-create", "gh-failed", false],
+for (const [head, diagnostic, fields] of [
+	[undefined, "gh: Could not add reviewer", "exit=1, category=unclassified"],
+	["feature/change", "gh: Could not add reviewer (HTTP 422)", "exit=1, category=validation, status=422"],
+] as const) test(`failed PR create with its own URL publishes without lookup ${head ? "with" : "without"} a head`, async () => {
+	const calls: string[][] = [];
+	const mocks = adapters((_executable, argv) => {
+		calls.push(argv);
+		const child = new Child(); queueMicrotask(() => {
+			child.stdout.write(`Created pull request:\n${prUrl}\n`);
+			child.stderr.write(diagnostic);
+			child.finish(1);
+		}); return child;
+	});
+	const outcome = await publish({ ...createPr, ...(head === undefined ? {} : { head }) }, safeContext, mocks);
+	code(outcome, "published", `pull request created (${prUrl}) but gh exited non-zero (${fields}); verify labels/assignees/reviewers`);
+	assert.deepEqual(calls.map(args => args.slice(0, 2)), [["pr", "create"]]);
+});
+
+for (const [scenario, stdout, exit, kind, head] of [
+	["no URL without a head", "Creating pull request", 1, "pr-create", undefined],
+	["no URL with an owner-qualified head", "", 1, "pr-create", "contributor:feature"],
+	["URL with a suffix", `${prUrl}/extra`, 1, "pr-create", undefined],
+	["URL for a different host", prUrl.replace("github.com", "other.example.com"), 1, "pr-create", undefined],
+	["URL for a different repo", prUrl.replace("owner/repo", "owner/other"), 1, "pr-create", undefined],
+	["successful create", prUrl, 0, "pr-create", "feature"],
+	["non-PR create failure", prUrl, 1, "issue-create", undefined],
 ] as const) test(`create with ${scenario} does not run PR lookup`, async () => {
 	const calls: string[][] = [];
 	const mocks = adapters((_executable, argv) => {
 		calls.push(argv);
 		const child = new Child(); queueMicrotask(() => { child.stdout.write(stdout); child.finish(exit); }); return child;
 	});
-	const outcome = await publish({ ...createPr, kind, ...(exit === 0 ? { head: "feature" } : {}) }, safeContext, mocks);
-	code(outcome, expected, hasUrl ? outcome.detail : exit ? "exit=1 category=unclassified; do not retry blindly" : undefined);
-	if (hasUrl) assert.ok(outcome.detail?.includes(prUrl));
+	const outcome = await publish({ ...createPr, kind, ...(head === undefined ? {} : { head }) }, safeContext, mocks);
+	const advice = kind === "pr-create" ? "; check before retrying" : "";
+	code(outcome, exit ? "gh-failed" : "published", exit ? `exit=1 category=unclassified; do not retry blindly${advice}` : undefined);
 	assert.deepEqual(calls.map(args => args.slice(0, 2)), [[kind === "pr-create" ? "pr" : "issue", "create"]]);
 });
 
@@ -792,6 +805,30 @@ for (const [termination, expected] of [["abort", "cancelled"], ["timeout", "gh-t
 	});
 }
 
+for (const [termination, expected] of [["abort", "cancelled"], ["timeout", "gh-timeout"], ["overflow", "gh-output-limit"]] as const) {
+	test(`PR lookup propagates ${termination} after create fails`, async () => {
+		const controller = new AbortController();
+		const calls: string[][] = [];
+		let expire!: () => void, lookup!: Child;
+		const mocks = adapters((_executable, argv) => {
+			calls.push(argv);
+			const child = new Child(); queueMicrotask(() => {
+				if (argv[1] === "list") {
+					lookup = child;
+					if (termination === "abort") controller.abort();
+					if (termination === "timeout") expire();
+					if (termination === "overflow") child.stdout.write(Buffer.alloc(256 * 1024 + 1));
+				}
+				child.finish(1);
+			}); return child;
+		});
+		mocks.clock = { after: (_ms, callback) => { expire = callback; return () => {}; } };
+		code(await publish({ ...createPr, head: "feature" }, { ...safeContext, signal: controller.signal }, mocks), expected);
+		assert.deepEqual(calls.map(args => args.slice(0, 2)), [["pr", "create"], ["pr", "list"]]);
+		assert.equal(lookup.kills, 1);
+	});
+}
+
 test("hosted PR lookup retains create executable and environment and filters the requested base", async () => {
 	const calls: (Spawned & { executable: string; shell?: boolean | string })[] = [];
 	const url = "https://ghe.example.com/Owner/Repo/pull/39";
@@ -806,8 +843,9 @@ test("hosted PR lookup retains create executable and environment and filters the
 	mocks.io!.realpath = async () => `/trusted/gh-${++resolves}`;
 	mocks.env = { ...ambientTokens };
 	const outcome = await publish({ ...createPr, host: hostedBase.host, head: "feature", base: "release" }, safeContext, mocks);
-	code(outcome, "published", outcome.detail);
+	code(outcome, "gh-failed");
 	assert.ok(outcome.detail?.includes(url));
+	assert.doesNotMatch(outcome.detail!, /feature|release/);
 	assert.equal(calls.length, 3);
 	const [preflight, creation, lookup] = calls;
 	assert.deepEqual(preflight.argv, ["auth", "status", "--hostname=ghe.example.com"]);

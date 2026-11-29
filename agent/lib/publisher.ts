@@ -314,20 +314,25 @@ function ghMessage(stderr: string, reflect: string[], run: Runtime): string {
 	}).map(line => line.slice(0, 120)).join(" ").slice(0, 400);
 }
 const PRIVATE_ADVISORY_HINT = "Repository security advisories are not available for private repositories (GitHub returns 404); if the repository is private, report the vulnerability privately another way.";
-function ghDetail(stderr: string, { reflect, advisoryEndpoint }: ChildOptions, run: Runtime, advice: string): string {
+interface GhExit { exit: number | "none"; category: GhCategory; status?: string }
+function ghDetail(stderr: string, { reflect, advisoryEndpoint }: ChildOptions, run: Runtime, { category, status }: GhExit): string {
+	const advice = GH_ADVICE[category];
 	if (!reflect) return advice;
-	const status = stderr.match(/HTTP (\d{3})/)?.[1], message = ghMessage(stderr, reflect, run);
+	const message = ghMessage(stderr, reflect, run);
 	const hint = status === "404" && advisoryEndpoint ? PRIVATE_ADVISORY_HINT : "";
 	return [status ? `status=${status}` : "", message ? `message=${JSON.stringify(message)}` : "", advice, hint].filter(Boolean).join("; ");
 }
-function childFailure(state: { code: number | null; failure?: PublishCode; stderr: string; options: ChildOptions; run: Runtime }): Failure | undefined {
+function childFailure(state: { code: number | null; failure?: PublishCode; stderr: string; options: ChildOptions; run: Runtime; captureStdout?: () => string }): Failure | undefined {
 	if (state.failure) return new Failure(state.failure);
 	if (state.code === 0) return undefined;
 	const category = classifyStderr(state.stderr);
-	const exit = Number.isInteger(state.code) && state.code! >= 0 && state.code! <= 255 ? state.code : "none";
-	const advice = GH_ADVICE[category];
-	const detail = state.code === null ? advice : ghDetail(state.stderr, state.options, state.run, advice);
-	return new Failure("gh-failed", undefined, `exit=${exit} category=${category}; ${detail}`);
+	const exit = Number.isInteger(state.code) && state.code! >= 0 && state.code! <= 255 ? state.code! : "none";
+	const status = state.stderr.match(/HTTP (\d{3})/)?.[1];
+	const reported = { exit, category, status } as const;
+	const detail = state.code === null ? GH_ADVICE[category] : ghDetail(state.stderr, state.options, state.run, reported);
+	const message = `exit=${exit} category=${category}; ${detail}`;
+	if (state.code !== null && state.captureStdout) return new GhExitFailure(message, state.captureStdout(), state.stderr, reported);
+	return new Failure("gh-failed", undefined, message);
 }
 function textCapture(limit: number) {
 	let text = "", remaining = limit;
@@ -344,11 +349,13 @@ function textCapture(limit: number) {
 interface ChildOptions { reflect?: string[]; expect?: readonly string[]; advisoryEndpoint?: boolean; stdout?: "capture" | "capture-on-exit-failure" }
 class GhExitFailure extends Failure {
 	readonly stdout: string;
+	readonly reported: GhExit;
 	/** gh refused because an open PR already exists for the head: nothing was created. */
 	readonly alreadyExists: boolean;
-	constructor(failure: Failure, stdout: string, stderr: string) {
-		super(failure.code, failure.diagnostics, failure.detail);
+	constructor(detail: string, stdout: string, stderr: string, reported: GhExit) {
+		super("gh-failed", undefined, detail);
 		this.stdout = stdout;
+		this.reported = reported;
 		this.alreadyExists = /\bpull request for branch\b.*\balready exists\b/i.test(stderr);
 	}
 }
@@ -373,10 +380,9 @@ function monitor(child: PublisherChild, run: Runtime, options: ChildOptions): Pr
 		child.on("error", () => stop("gh-failed"));
 		child.once("close", (code: number | null) => {
 			cancelTimer(); run.context.signal?.removeEventListener("abort", abort);
-			const stderrText = stderr.take();
-			const error = childFailure({ code, failure, stderr: stderrText, options, run });
-			if (error) return reject(!failure && code !== null && options.stdout === "capture-on-exit-failure"
-				? new GhExitFailure(error, stdout.take(), stderrText) : error);
+			const captureStdout = options.stdout === "capture-on-exit-failure" ? stdout.take : undefined;
+			const error = childFailure({ code, failure, stderr: stderr.take(), options, run, captureStdout });
+			if (error) return reject(error);
 			try { resolve(expected ? confirmedOutput(expected, stdout.take()) : options.stdout === "capture" ? stdout.take() : undefined); }
 			catch (unexpected) { reject(unexpected); }
 		});
@@ -410,22 +416,22 @@ async function lookupPrUrl(list: ListPr, args: string[], target: string): Promis
 		if (entries.length === 0) return null;
 		const url: unknown = entries[0]?.url;
 		return matchingPrUrl(url, target) ? url : undefined;
-	} catch { return undefined; }
-}
-async function reconcilePrCreate(request: PrCreate, failure: GhExitFailure, list: ListPr): Promise<string> {
-	const { host, repo, head, base } = request;
-	const target = `${host ?? "github.com"}/${repo}`;
-	if (head === undefined) {
-		const url = failure.stdout.split(/\s+/u).find(value => matchingPrUrl(value, target));
-		if (!url) throw failure;
-		return url;
+	} catch (error) {
+		if (error instanceof Failure && ["cancelled", "gh-timeout", "gh-output-limit"].includes(error.code)) throw error;
+		return undefined;
 	}
+}
+async function prCreateRetryNote({ host, repo, head, base }: PrCreate, target: string, list: ListPr): Promise<string> {
+	if (head === undefined || head.includes(":")) return "check before retrying";
 	const argv = ["pr", "list", "--repo", host ? target : repo, "--head", head, "--state", "open", "--json", "url", "--limit", "1"];
 	if (base !== undefined) argv.push("--base", base);
 	const url = await lookupPrUrl(list, argv, target);
-	if (url) return url;
-	const note = url === null ? `no open pull request found for ${head}` : "reconcile failed, check before retrying";
-	throw new Failure(failure.code, failure.diagnostics, `${failure.detail}; ${note}`);
+	if (url) return `an open pull request exists for the head (${url}); check it before retrying`;
+	return url === null ? "no open pull request found for the head" : "reconcile failed, check before retrying";
+}
+function prCreatedWarning(url: string, { exit, category, status }: GhExit): string {
+	const fields = `exit=${exit}, category=${category}${status ? `, status=${status}` : ""}`;
+	return `pull request created (${url}) but gh exited non-zero (${fields}); verify labels/assignees/reviewers`;
 }
 async function sendPrCreate(argv: () => string[], request: PrCreate, env: NodeJS.ProcessEnv, run: Runtime, options: ChildOptions): Promise<{ output?: string; warning?: string }> {
 	const executable = await ghExecutable(run);
@@ -434,8 +440,11 @@ async function sendPrCreate(argv: () => string[], request: PrCreate, env: NodeJS
 	} catch (error) {
 		if (!(error instanceof GhExitFailure)) throw error;
 		if (error.alreadyExists) throw new Failure(error.code, error.diagnostics, `${error.detail}; an open pull request already exists for this head, nothing was created; use pr-edit`);
-		const url = await reconcilePrCreate(request, error, args => spawnGh(executable, () => args, env, run, { stdout: "capture" }));
-		return { warning: `pull request created (${url}) but gh reported a follow-up failure: ${error.detail}; verify labels/assignees/reviewers` };
+		const target = `${request.host ?? "github.com"}/${request.repo}`;
+		const url = error.stdout.split(/\s+/u).find(value => matchingPrUrl(value, target));
+		if (url) return { warning: prCreatedWarning(url, error.reported) };
+		const note = await prCreateRetryNote(request, target, args => spawnGh(executable, () => args, env, run, { stdout: "capture" }));
+		throw new Failure(error.code, error.diagnostics, `${error.detail}; ${note}`);
 	}
 }
 interface SendState { bytes: Buffer[]; paths: string[]; closeComment?: "uncertain" | "posted" }
