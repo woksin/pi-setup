@@ -31,6 +31,7 @@ export const HELP = `Usage: pi-train [--repo-dir path] [--dry-run] [--json] <com
 
 Manifest store: \$PI_TRAIN_DIR or ~/.pi/trains. Dry runs print commands and change nothing.
 ETA: ISO 8601 with timezone or +90m/+2h/+1d. Gate duration: e.g. 90m or 2h.
+Fold can target a shipped train while its PR is open; run pi-train ship to update that PR.
 Local train packages are not implemented in this slice.
 
 Examples:
