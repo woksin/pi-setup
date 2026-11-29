@@ -697,6 +697,113 @@ function recording(exitCodes: Record<string, number | null> = {}) {
 	return { calls, mocks };
 }
 
+const createPr = { kind: "pr-create", repo: base.repo, title: "Proposed change", body: "Reflected body" };
+const prUrl = "https://github.com/owner/repo/pull/39";
+
+for (const [scenario, listOutput, listExit, note] of [
+	["matched", JSON.stringify([{ url: prUrl }]), 0, undefined],
+	["no match", "[]", 0, /no open pull request found for feature\/change/],
+	["lookup error", "", 1, /reconcile failed, check before retrying/],
+	["invalid JSON", "not JSON", 0, /reconcile failed, check before retrying/],
+	["invalid URL", JSON.stringify([{ url: `${prUrl}?secret=private-value` }]), 0, /reconcile failed, check before retrying/],
+] as const) test(`failed PR create with a head: ${scenario}`, async () => {
+	const calls: string[][] = [];
+	const mocks = adapters((_executable, argv) => {
+		calls.push(argv);
+		const child = new Child(); queueMicrotask(() => {
+			if (argv[1] === "list") {
+				child.stdout.write(listOutput);
+				child.stderr.write("gh: Lookup diagnostic");
+				child.finish(listExit);
+			} else {
+				child.stdout.write(`${prUrl}\n`);
+				child.stderr.write("gh: Could not add reviewer (HTTP 422)\nReflected body\n/home/scanner-fixture/private-value");
+				child.finish(1);
+			}
+		}); return child;
+	});
+	const outcome = await publish({ ...createPr, head: "feature/change", reviewers: ["writer"] }, safeContext, mocks);
+	code(outcome, note ? "gh-failed" : "published", outcome.detail);
+	if (note) {
+		assert.match(outcome.detail!, note);
+		assert.ok(!outcome.detail!.includes(prUrl));
+	} else {
+		assert.ok(outcome.detail!.includes(prUrl));
+		assert.match(outcome.detail!, /verify labels\/assignees\/reviewers/);
+	}
+	assert.match(outcome.detail!, /exit=1.*status=422.*Could not add reviewer/);
+	assert.doesNotMatch(outcome.detail!, /Reflected body|Lookup diagnostic/);
+	assert.deepEqual(calls[0].slice(0, 2), ["pr", "create"]);
+	assert.deepEqual(calls.slice(1), [["pr", "list", "--repo", base.repo, "--head", "feature/change", "--state", "open", "--json", "url", "--limit", "1"]]);
+});
+
+for (const [scenario, stdout, exit, kind, expected, hasUrl] of [
+	["URL without a head", `Created pull request:\n${prUrl}\n`, 1, "pr-create", "published", true],
+	["no URL without a head", "Creating pull request", 1, "pr-create", "gh-failed", false],
+	["URL with a suffix", `${prUrl}/extra`, 1, "pr-create", "gh-failed", false],
+	["URL for a different host", prUrl.replace("github.com", "other.example.com"), 1, "pr-create", "gh-failed", false],
+	["successful create", prUrl, 0, "pr-create", "published", false],
+	["non-PR create failure", prUrl, 1, "issue-create", "gh-failed", false],
+] as const) test(`create with ${scenario} does not run PR lookup`, async () => {
+	const calls: string[][] = [];
+	const mocks = adapters((_executable, argv) => {
+		calls.push(argv);
+		const child = new Child(); queueMicrotask(() => { child.stdout.write(stdout); child.finish(exit); }); return child;
+	});
+	const outcome = await publish({ ...createPr, kind, ...(exit === 0 ? { head: "feature" } : {}) }, safeContext, mocks);
+	code(outcome, expected, hasUrl ? outcome.detail : exit ? "exit=1 category=unclassified; do not retry blindly" : undefined);
+	if (hasUrl) assert.ok(outcome.detail?.includes(prUrl));
+	assert.deepEqual(calls.map(args => args.slice(0, 2)), [[kind === "pr-create" ? "pr" : "issue", "create"]]);
+});
+
+for (const [termination, expected] of [["abort", "cancelled"], ["timeout", "gh-timeout"], ["overflow", "gh-output-limit"], ["error", "gh-failed"]] as const) {
+	test(`PR create ${termination} does not trigger lookup even with a head and URL`, async () => {
+		const controller = new AbortController();
+		let expire!: () => void, calls = 0;
+		const mocks = adapters(() => {
+			calls++;
+			const child = new Child(); queueMicrotask(() => {
+				child.stdout.write(`${prUrl}\n`);
+				if (termination === "abort") controller.abort();
+				if (termination === "timeout") expire();
+				if (termination === "overflow") child.stdout.write(Buffer.alloc(256 * 1024 + 1));
+				if (termination === "error") child.emit("error", new Error("private-value"));
+				child.finish(1);
+			}); return child;
+		});
+		mocks.clock = { after: (_ms, callback) => { expire = callback; return () => {}; } };
+		code(await publish({ ...createPr, head: "feature" }, { ...safeContext, signal: controller.signal }, mocks), expected);
+		assert.equal(calls, 1);
+	});
+}
+
+test("hosted PR lookup retains create executable and environment and filters the requested base", async () => {
+	const calls: (Spawned & { executable: string; shell?: boolean | string })[] = [];
+	const url = "https://ghe.example.com/Owner/Repo/pull/39";
+	const mocks = adapters((executable, argv, { env, shell }) => {
+		calls.push({ executable, argv, env: env as NodeJS.ProcessEnv, shell });
+		const child = new Child(); queueMicrotask(() => {
+			if (argv[1] === "list") child.stdout.write(JSON.stringify([{ url }]));
+			child.finish(argv[1] === "create" ? 1 : 0);
+		}); return child;
+	});
+	let resolves = 0;
+	mocks.io!.realpath = async () => `/trusted/gh-${++resolves}`;
+	mocks.env = { ...ambientTokens };
+	const outcome = await publish({ ...createPr, host: hostedBase.host, head: "feature", base: "release" }, safeContext, mocks);
+	code(outcome, "published", outcome.detail);
+	assert.ok(outcome.detail?.includes(url));
+	assert.equal(calls.length, 3);
+	const [preflight, creation, lookup] = calls;
+	assert.deepEqual(preflight.argv, ["auth", "status", "--hostname=ghe.example.com"]);
+	assert.deepEqual(lookup.argv, ["pr", "list", "--repo", "ghe.example.com/owner/repo", "--head", "feature", "--state", "open", "--json", "url", "--limit", "1", "--base", "release"]);
+	assert.equal(lookup.executable, creation.executable);
+	assert.equal(lookup.shell, false);
+	assert.deepEqual(lookup.env, creation.env);
+	assert.equal(lookup.env.GH_HOST, "ghe.example.com");
+	for (const name of [...TOKEN_NAMES, "GH_REPO"]) assert.equal(lookup.env[name], undefined);
+});
+
 test("hosted run: preflight then send; send pins GH_HOST to the host over ambient GH_HOST and uses HOST/OWNER/REPO", async () => {
 	const { calls, mocks } = recording();
 	code(await publish({ ...hostedBase, body: "Safe" }, safeContext, mocks), "published");

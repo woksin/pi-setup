@@ -341,7 +341,14 @@ function textCapture(limit: number) {
 		take() { const captured = text + decoder.decode(); text = ""; return captured; },
 	};
 }
-interface ChildOptions { reflect?: string[]; expect?: readonly string[]; advisoryEndpoint?: boolean }
+interface ChildOptions { reflect?: string[]; expect?: readonly string[]; advisoryEndpoint?: boolean; stdout?: "capture" | "capture-on-exit-failure" }
+class GhExitFailure extends Failure {
+	readonly stdout: string;
+	constructor(failure: Failure, stdout: string) {
+		super(failure.code, failure.diagnostics, failure.detail);
+		this.stdout = stdout;
+	}
+}
 function confirmedOutput(expected: readonly string[], text: string): string {
 	const output = text.trim();
 	if (expected.includes(output)) return output;
@@ -364,22 +371,67 @@ function monitor(child: PublisherChild, run: Runtime, options: ChildOptions): Pr
 		child.once("close", (code: number | null) => {
 			cancelTimer(); run.context.signal?.removeEventListener("abort", abort);
 			const error = childFailure({ code, failure, stderr: stderr.take(), options, run });
-			if (error) return reject(error);
-			try { resolve(expected && confirmedOutput(expected, stdout.take())); } catch (unexpected) { reject(unexpected); }
+			if (error) return reject(!failure && code !== null && options.stdout === "capture-on-exit-failure"
+				? new GhExitFailure(error, stdout.take()) : error);
+			try { resolve(expected ? confirmedOutput(expected, stdout.take()) : options.stdout === "capture" ? stdout.take() : undefined); }
+			catch (unexpected) { reject(unexpected); }
 		});
-		watchStream(child.stdout, stop, expected ? stdout.append : undefined); watchStream(child.stderr, stop, stderr.append);
+		watchStream(child.stdout, stop, expected || options.stdout ? stdout.append : undefined); watchStream(child.stderr, stop, stderr.append);
 		run.context.signal?.addEventListener("abort", abort, { once: true });
 		if (run.context.signal?.aborted) abort();
 	});
 }
 async function runGh(argv: () => string[], env: NodeJS.ProcessEnv, run: Runtime, options: ChildOptions = {}): Promise<string | undefined> {
-	const executable = await ghExecutable(run);
+	return spawnGh(await ghExecutable(run), argv, env, run, options);
+}
+async function spawnGh(executable: string, argv: () => string[], env: NodeJS.ProcessEnv, run: Runtime, options: ChildOptions): Promise<string | undefined> {
 	cancelled(run.context.signal);
 	const args = argv();
 	try {
 		const child = run.spawn(executable, args, { shell: false, stdio: ["ignore", "pipe", "pipe"], env, cwd: run.context.cwd });
 		return await monitor(child, run, options);
 	} catch (error) { if (error instanceof Failure) throw error; throw new Failure("gh-failed"); }
+}
+type PrCreate = Extract<PublishRequest, { kind: "pr-create" }>;
+const PR_URL = /^https:\/\/([A-Za-z0-9.-]+\/[A-Za-z0-9][A-Za-z0-9-]*\/(?:\.github|[A-Za-z0-9_][A-Za-z0-9_.-]*))\/pull\/[1-9][0-9]{0,15}$/;
+function matchingPrUrl(value: unknown, target: string): value is string {
+	return typeof value === "string" && PR_URL.exec(value)?.[1].toLowerCase() === target.toLowerCase();
+}
+type ListPr = (args: string[]) => Promise<string | undefined>;
+/** null is a confirmed empty list; undefined is an inconclusive lookup. */
+async function lookupPrUrl(list: ListPr, args: string[], target: string): Promise<string | null | undefined> {
+	try {
+		const entries: unknown = JSON.parse(await list(args) ?? "");
+		if (!Array.isArray(entries)) return undefined;
+		if (entries.length === 0) return null;
+		const url: unknown = entries[0]?.url;
+		return matchingPrUrl(url, target) ? url : undefined;
+	} catch { return undefined; }
+}
+async function reconcilePrCreate(request: PrCreate, failure: GhExitFailure, list: ListPr): Promise<string> {
+	const { host, repo, head, base } = request;
+	const target = `${host ?? "github.com"}/${repo}`;
+	if (head === undefined) {
+		const url = failure.stdout.split(/\s+/u).find(value => matchingPrUrl(value, target));
+		if (!url) throw failure;
+		return url;
+	}
+	const argv = ["pr", "list", "--repo", host ? target : repo, "--head", head, "--state", "open", "--json", "url", "--limit", "1"];
+	if (base !== undefined) argv.push("--base", base);
+	const url = await lookupPrUrl(list, argv, target);
+	if (url) return url;
+	const note = url === null ? `no open pull request found for ${head}` : "reconcile failed, check before retrying";
+	throw new Failure(failure.code, failure.diagnostics, `${failure.detail}; ${note}`);
+}
+async function sendPrCreate(argv: () => string[], request: PrCreate, env: NodeJS.ProcessEnv, run: Runtime, options: ChildOptions): Promise<{ output?: string; warning?: string }> {
+	const executable = await ghExecutable(run);
+	try {
+		return { output: await spawnGh(executable, argv, env, run, { ...options, stdout: "capture-on-exit-failure" }) };
+	} catch (error) {
+		if (!(error instanceof GhExitFailure)) throw error;
+		const url = await reconcilePrCreate(request, error, args => spawnGh(executable, () => args, env, run, { stdout: "capture" }));
+		return { warning: `pull request created (${url}) but gh reported a follow-up failure: ${error.detail}; verify labels/assignees/reviewers` };
+	}
 }
 interface SendState { bytes: Buffer[]; paths: string[]; closeComment?: "uncertain" | "posted" }
 function skipCommand({ onLastOutput, skipIfBlank }: GhCommand, lastOutput: string | undefined, bytes: Buffer[]): boolean {
@@ -389,18 +441,25 @@ function skipCommand({ onLastOutput, skipIfBlank }: GhCommand, lastOutput: strin
 function targetsSecurityAdvisories(request: PublishRequest): boolean {
 	return request.kind === "api" && /^\/?(?:api\/v3\/)?repos\/[^/?#]+\/[^/?#]+\/security-advisories(?:[/?#]|$)/.test(request.endpoint);
 }
-async function send(plan: GhPlan, state: SendState, run: Runtime, advisoryEndpoint: boolean): Promise<void> {
+async function send(plan: GhPlan, state: SendState, run: Runtime, request: PublishRequest): Promise<string | undefined> {
 	const env = environment(run.env, plan.host), reflect = reflectionTexts(plan, state.bytes);
-	let lastOutput: string | undefined;
+	const advisoryEndpoint = targetsSecurityAdvisories(request);
+	let lastOutput: string | undefined, detail: string | undefined;
 	for (const command of [plan, ...(plan.followups ?? [])]) {
 		if (skipCommand(command, lastOutput, state.bytes)) continue;
 		const { argv, expect, postsCloseComment } = command;
 		if (postsCloseComment) state.closeComment = "uncertain";
-		const output = await runGh(() => argv.map(arg => typeof arg === "string" ? arg : materialize(arg, state)), env, run, { reflect, expect, advisoryEndpoint });
+		const args = () => argv.map(arg => typeof arg === "string" ? arg : materialize(arg, state));
+		const options = { reflect, expect, advisoryEndpoint };
+		const { output, warning } = command === plan && request.kind === "pr-create"
+			? await sendPrCreate(args, request, env, run, options)
+			: { output: await runGh(args, env, run, options), warning: undefined };
 		if (postsCloseComment) state.closeComment = "posted";
 		if (output === "pr") throw new Failure("gh-failed", undefined, "target is a pull request; use pr-close instead");
 		lastOutput = output ?? lastOutput;
+		detail = warning ?? detail;
 	}
+	return detail;
 }
 function closeCommentAdvice(outcome: PublishResult, comment: SendState["closeComment"]): PublishResult {
 	if (!outcome.isError || !comment) return outcome;
@@ -443,8 +502,8 @@ export async function publish(value: unknown, context: PublisherContext = {}, ad
 		await run.io.chmod(directory, 0o700);
 		const paths = await snapshots({ dir: directory, plan, bytes }, run);
 		state = { bytes, paths };
-		await send(plan, state, run, targetsSecurityAdvisories(request));
-		outcome = result("published");
+		const detail = await send(plan, state, run, request);
+		outcome = result("published", undefined, detail);
 	} catch (error) { outcome = failed(error); }
 	return closeCommentAdvice(await cleanup({ directory, outcome }, run.io), state?.closeComment);
 }
