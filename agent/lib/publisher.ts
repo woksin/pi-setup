@@ -344,9 +344,12 @@ function textCapture(limit: number) {
 interface ChildOptions { reflect?: string[]; expect?: readonly string[]; advisoryEndpoint?: boolean; stdout?: "capture" | "capture-on-exit-failure" }
 class GhExitFailure extends Failure {
 	readonly stdout: string;
-	constructor(failure: Failure, stdout: string) {
+	/** gh refused because an open PR already exists for the head: nothing was created. */
+	readonly alreadyExists: boolean;
+	constructor(failure: Failure, stdout: string, stderr: string) {
 		super(failure.code, failure.diagnostics, failure.detail);
 		this.stdout = stdout;
+		this.alreadyExists = /\bpull request for branch\b.*\balready exists\b/i.test(stderr);
 	}
 }
 function confirmedOutput(expected: readonly string[], text: string): string {
@@ -370,9 +373,10 @@ function monitor(child: PublisherChild, run: Runtime, options: ChildOptions): Pr
 		child.on("error", () => stop("gh-failed"));
 		child.once("close", (code: number | null) => {
 			cancelTimer(); run.context.signal?.removeEventListener("abort", abort);
-			const error = childFailure({ code, failure, stderr: stderr.take(), options, run });
+			const stderrText = stderr.take();
+			const error = childFailure({ code, failure, stderr: stderrText, options, run });
 			if (error) return reject(!failure && code !== null && options.stdout === "capture-on-exit-failure"
-				? new GhExitFailure(error, stdout.take()) : error);
+				? new GhExitFailure(error, stdout.take(), stderrText) : error);
 			try { resolve(expected ? confirmedOutput(expected, stdout.take()) : options.stdout === "capture" ? stdout.take() : undefined); }
 			catch (unexpected) { reject(unexpected); }
 		});
@@ -429,6 +433,7 @@ async function sendPrCreate(argv: () => string[], request: PrCreate, env: NodeJS
 		return { output: await spawnGh(executable, argv, env, run, { ...options, stdout: "capture-on-exit-failure" }) };
 	} catch (error) {
 		if (!(error instanceof GhExitFailure)) throw error;
+		if (error.alreadyExists) throw new Failure(error.code, error.diagnostics, `${error.detail}; an open pull request already exists for this head, nothing was created; use pr-edit`);
 		const url = await reconcilePrCreate(request, error, args => spawnGh(executable, () => args, env, run, { stdout: "capture" }));
 		return { warning: `pull request created (${url}) but gh reported a follow-up failure: ${error.detail}; verify labels/assignees/reviewers` };
 	}

@@ -737,6 +737,21 @@ for (const [scenario, listOutput, listExit, note] of [
 	assert.deepEqual(calls.slice(1), [["pr", "list", "--repo", base.repo, "--head", "feature/change", "--state", "open", "--json", "url", "--limit", "1"]]);
 });
 
+test("failed PR create because a PR already exists is not reported as created", async () => {
+	const calls: string[][] = [];
+	const mocks = adapters((_executable, argv) => {
+		calls.push(argv);
+		const child = new Child(); queueMicrotask(() => {
+			child.stderr.write(`a pull request for branch "feature/change" into branch "main" already exists:\n${prUrl}\n`);
+			child.finish(1);
+		}); return child;
+	});
+	const outcome = await publish({ ...createPr, head: "feature/change" }, safeContext, mocks);
+	code(outcome, "gh-failed", outcome.detail);
+	assert.match(outcome.detail!, /already exists for this head, nothing was created/);
+	assert.equal(calls.length, 1);
+});
+
 for (const [scenario, stdout, exit, kind, expected, hasUrl] of [
 	["URL without a head", `Created pull request:\n${prUrl}\n`, 1, "pr-create", "published", true],
 	["no URL without a head", "Creating pull request", 1, "pr-create", "gh-failed", false],
