@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 4e3c10bce82e73f19d2deb8863cb68a0c08cc4d5963412292ac277c6664cdc79
+// pi-setup-source-sha256: 05fc2f41f06bbeaafb4adbb5f50d8386921aaa018d8624fcbdb925e2b67c0391
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -2150,27 +2150,42 @@ async function nudgeTerminal(name, ctx, { tty, text: text4 }, beforeSend) {
   }
   const escaped = appleScriptString(text4);
   const script = name === "terminal-app" ? `tell application "Terminal"
-repeat with w in windows
-repeat with t in tabs of w
-if tty of t is "/dev/${tty}" then
-do script "${escaped}" in t
-return "sent"
-end if
-end repeat
-end repeat
-return "not-found"
+  repeat with w in windows
+    set targetTab to missing value
+    try
+      repeat with t in tabs of w
+        if tty of t is "/dev/${tty}" then
+          set targetTab to contents of t
+          exit repeat
+        end if
+      end repeat
+    end try
+    if targetTab is not missing value then
+      do script "${escaped}" in targetTab
+      return "sent"
+    end if
+  end repeat
+  return "not-found"
 end tell` : `tell application "iTerm2"
-repeat with w in windows
-repeat with t in tabs of w
-repeat with s in sessions of t
-if tty of s is "/dev/${tty}" then
-tell s to write text "${escaped}"
-return "sent"
-end if
-end repeat
-end repeat
-end repeat
-return "not-found"
+  repeat with w in windows
+    set targetSession to missing value
+    try
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if tty of s is "/dev/${tty}" then
+            set targetSession to contents of s
+            exit repeat
+          end if
+        end repeat
+        if targetSession is not missing value then exit repeat
+      end repeat
+    end try
+    if targetSession is not missing value then
+      tell targetSession to write text "${escaped}"
+      return "sent"
+    end if
+  end repeat
+  return "not-found"
 end tell`;
   await guardQuit(beforeSend);
   const result3 = await ctx.run("osascript", ["-e", script], { timeoutMs: 1e4 });

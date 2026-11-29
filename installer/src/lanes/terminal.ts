@@ -71,30 +71,46 @@ async function nudgeTerminal(name: string, ctx: LanesCtx, { tty, text }: { tty: 
     return "sent";
   }
   const escaped = appleScriptString(text);
+  // Some windows have no tabs. Guard lookup per window, but let send errors propagate.
   const script = name === "terminal-app"
     ? `tell application "Terminal"
-repeat with w in windows
-repeat with t in tabs of w
-if tty of t is "/dev/${tty}" then
-do script "${escaped}" in t
-return "sent"
-end if
-end repeat
-end repeat
-return "not-found"
+  repeat with w in windows
+    set targetTab to missing value
+    try
+      repeat with t in tabs of w
+        if tty of t is "/dev/${tty}" then
+          set targetTab to contents of t
+          exit repeat
+        end if
+      end repeat
+    end try
+    if targetTab is not missing value then
+      do script "${escaped}" in targetTab
+      return "sent"
+    end if
+  end repeat
+  return "not-found"
 end tell`
     : `tell application "iTerm2"
-repeat with w in windows
-repeat with t in tabs of w
-repeat with s in sessions of t
-if tty of s is "/dev/${tty}" then
-tell s to write text "${escaped}"
-return "sent"
-end if
-end repeat
-end repeat
-end repeat
-return "not-found"
+  repeat with w in windows
+    set targetSession to missing value
+    try
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if tty of s is "/dev/${tty}" then
+            set targetSession to contents of s
+            exit repeat
+          end if
+        end repeat
+        if targetSession is not missing value then exit repeat
+      end repeat
+    end try
+    if targetSession is not missing value then
+      tell targetSession to write text "${escaped}"
+      return "sent"
+    end if
+  end repeat
+  return "not-found"
 end tell`;
   await guardQuit(beforeSend);
   const result = await ctx.run("osascript", ["-e", script], { timeoutMs: 10000 });

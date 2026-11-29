@@ -47,6 +47,27 @@ test("all terminal backends quote shell and AppleScript without executing a term
   assert.equal(await terminalBackend("tmux").start(ctx, { id: "L1", cwd, command: cmd }), 1);
   assert.ok(calls.some(([, args]) => args[0] === "new-session"));
 });
+for (const [backend, send] of [["terminal-app", /^ *do script /m], ["iterm", /^ *tell \w+ to write text /m]] as const) {
+  test(`${backend} nudge guards tab lookup per window, not the send`, async () => {
+    const ctx = laneCtx({ run: async (name, [flag, script]) => {
+      assert.equal(name, "osascript");
+      assert.equal(flag, "-e");
+      const guarded = /^ *repeat with w in windows\n(?: *set [^\n]+\n)* *try\n( *repeat with t in tabs of w\n[\s\S]*?)^ *end try\n([\s\S]+)$/m.exec(script);
+      assert.ok(guarded, "tab lookup must be guarded inside the window loop");
+      const [, lookup, afterLookup] = guarded;
+      assert.match(lookup, /if tty of [ts] is "\/dev\/ttys003" then/);
+      assert.doesNotMatch(lookup, send);
+      assert.doesNotMatch(afterLookup, /^ *try$/m);
+      assert.match(afterLookup, send);
+      assert.match(afterLookup, /end repeat\n *return "not-found"\nend tell$/);
+      return { code: 0, stdout: "not-found\n", stderr: "", timedOut: false };
+    } });
+    const nudge = () => terminalBackend(backend).nudge(ctx, { tty: "ttys003", text: "hello" });
+    assert.equal(await nudge(), "not-found");
+    ctx.run = async () => ({ code: 1, stdout: "", stderr: "send failed", timedOut: false });
+    await assert.rejects(nudge, Error);
+  });
+}
 test("running pi uses exact pids and resolves cwd on both platforms", async () => {
   for (const platform of ["darwin", "linux"]) {
     const calls: string[] = [];
