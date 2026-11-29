@@ -183,6 +183,50 @@ test("nested Secret sections inside a redacted section stay fast with an allowli
 	assert.ok(performance.now() - started < 2_000);
 });
 
+test("credential fields in grep and rg record shapes stay masked", () => {
+	const value = ["Fixture", "456b"].join("");
+	const short = ["abc", "123"].join("");
+	for (const [source, secret] of [
+		[`app.yaml:db_password: ${value}`, value],
+		[`C:\\dir\\app.yaml:3:db_password: ${value}`, value],
+		[`12-db_password: ${value}`, value],
+		[`.env-12-db_password: ${value}`, value],
+		[`app.yaml-12-command: db_password=${value}`, value],
+		[`app.yaml:1:db_password: Fixture123a\0app.yaml:2:db_password: ${value}\0`, value],
+		[`app.yaml\x003:db_password: ${value}`, value],
+		[`src/a-1-b.yaml:3:db_password: ${value}`, value],
+		[`app.env:3:DB_PASSWORD=${short}`, short],
+		[`app.yaml:1:- name: DB_PASSWORD\napp.yaml-2-  value: ${value}`, value],
+	] as const) {
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.ok(result.count >= 1, source);
+			assert.ok(!result.text.includes(secret), source);
+		}
+	}
+});
+
+test("a grep source-line exemption needs an empty call, not an open parenthesis", () => {
+	const value = ["42:Lemon", "pie("].join("");
+	for (const mode of [undefined, "outbound"] as const) {
+		const result = scan(["db.password.ts", value].join(":"), [], { mode });
+		assert.ok(!result.text.includes(value));
+	}
+});
+
+test("outbound rendering never reproduces an input marker inside a merged Secret section", () => {
+	const key = "AKIA" + "Z1".repeat(8);
+	const source = `password: '[REDACTED:${key}]{"kind":"Secret","data":{"n":"x'y","a":"${"Q".repeat(66_000)}"}}`;
+	assert.ok(!scan(source, [], { mode: "outbound" }).text.includes(key));
+});
+
+test("many slash values on one grep line stay fast", () => {
+	const source = "app.yaml:1:" + ["password=", "/", "Ab12Cd34Ef56 "].join("").repeat(8000);
+	const started = performance.now();
+	scan(source, []);
+	assert.ok(performance.now() - started < 2_000);
+});
+
 test("grep location rescans stay linear across many result lines", () => {
 	const source = Array.from({ length: 20_000 }, (_, index) => `app.yaml:${index}:name: value-${index}`).join("\n");
 	const started = performance.now();
