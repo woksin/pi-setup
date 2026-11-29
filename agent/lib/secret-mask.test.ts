@@ -197,6 +197,9 @@ test("credential fields in grep and rg record shapes stay masked", () => {
 		[`src/a-1-b.yaml:3:db_password: ${value}`, value],
 		[`app.env:3:DB_PASSWORD=${short}`, short],
 		[`app.yaml:1:- name: DB_PASSWORD\napp.yaml-2-  value: ${value}`, value],
+		[`my app.yaml:3:db_password: ${value}`, value],
+		[`9:- name: DB_PASSWORD\n10-  value: ${value}`, value],
+		[`app.yaml:9:- name: DB_PASSWORD\napp.yaml-10-  value: ${value}`, value],
 	] as const) {
 		for (const mode of [undefined, "outbound"] as const) {
 			const result = scan(source, [], { mode });

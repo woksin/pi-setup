@@ -521,35 +521,61 @@ function collect(text: string, out: Candidate[]): void {
 
 // Two readings of a record prefix: the shortest path before a line location (also context lines and
 // single-file `line:`), and the path up to its first colon (also `-H` without line numbers, and paths
-// containing `-digits-`). NUL record separators (-z/-Z) become newlines in the views.
+// containing `-digits-`). Paths may contain spaces. NUL record separators (-z/-Z) become newlines.
 const GREP_PREFIXES = [
-	/(?:(?:[A-Za-z]:[\\/])?[^\s:\0]+?[:-])?\d+[:-](?:\d+[:-])?/y,
-	/(?:[A-Za-z]:[\\/])?[^\s:\0]+:(?:\d+[:-](?:\d+[:-])?)?/y,
+	/(?:(?:[A-Za-z]:[\\/])?[^:\0\r\n]+?[:-])?\d+[:-](?:\d+[:-])?/y,
+	/(?:[A-Za-z]:[\\/])?[^:\0\r\n]+:(?:\d+[:-](?:\d+[:-])?)?/y,
 ];
 
-export function grepContentViews(text: string): string[] {
-	const views: string[] = [];
+interface ContentView { text: string; starts: number[]; sources: number[] }
+
+// The record contents with their prefixes removed, so indentation is the content's own. `starts[i]` is where
+// record i begins in the view and `sources[i]` where that content begins in the original text.
+export function grepContentViews(text: string): ContentView[] {
+	const views: ContentView[] = [];
 	for (const prefix of GREP_PREFIXES) {
-		const parts: string[] = [];
+		const parts: string[] = [], starts: number[] = [], sources: number[] = [];
 		const boundary = /[\n\0]/g;
-		let changed = false;
+		let changed = false, length = 0;
 		for (let record = 0; record <= text.length;) {
 			prefix.lastIndex = record;
 			const location = prefix.exec(text);
 			const content = location ? record + location[0].length : record;
-			if (location) { parts.push(" ".repeat(location[0].length)); changed = true; }
+			if (location) changed = true;
 			boundary.lastIndex = content;
 			const next = boundary.exec(text);
 			const end = next ? next.index : text.length;
+			starts.push(length);
+			sources.push(content);
 			parts.push(text.slice(content, end));
+			length += end - content;
 			if (!next) break;
 			parts.push("\n");
+			length++;
 			if (next[0] === "\0") changed = true;
 			record = end + 1;
 		}
-		if (changed) views.push(parts.join(""));
+		if (changed) views.push({ text: parts.join(""), starts, sources });
 	}
 	return views;
+}
+
+function viewCandidates(view: ContentView, out: Candidate[]): void {
+	const found: Candidate[] = [];
+	collect(view.text, found);
+	// Positions map back within their record; an end is mapped from its last character.
+	const source = (position: number): number => {
+		let low = 0, high = view.starts.length - 1;
+		while (low < high) {
+			const middle = (low + high + 1) >> 1;
+			if (view.starts[middle] <= position) low = middle; else high = middle - 1;
+		}
+		return view.sources[low] + position - view.starts[low];
+	};
+	for (const candidate of found) {
+		if (candidate.end <= candidate.start) continue;
+		out.push({ ...candidate, start: source(candidate.start), end: source(candidate.end - 1) + 1 });
+	}
 }
 
 export function scan(text: string, allowlist: readonly string[] = [], options: ScanOptions = {}): Scan {
@@ -564,8 +590,8 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 		: [...text.matchAll(/\[REDACTED:[A-Za-z0-9-]{1,64}\]/g)].map(m => ({ start: m.index, end: m.index + m[0].length }));
 	collect(text, out);
 	// grep/rg records put `path:line:` (or context `path-line-`) before the content, which hides the
-	// content's own fields. Also scan views with those prefixes blanked, at the same offsets.
-	for (const view of grepContentViews(text)) collect(view, out);
+	// content's own fields. Also scan the record contents without those prefixes.
+	for (const view of grepContentViews(text)) viewCandidates(view, out);
 	const allowed: RegExp[] = [];
 	for (const pattern of options.mode === "outbound" ? [] : allowlist) { try { allowed.push(new RegExp(pattern)); } catch { /* invalid exemptions do not allow anything */ } }
 	// Prefer the whole containing value, then the more specific earlier recognizer on ties.
