@@ -1438,6 +1438,23 @@ class PhaseTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 127, result.stderr)
 
+    def test_dotnet_shim_falls_back_with_scrubbed_environment(self):
+        real = self.root / "real's $dotnet bin"
+        real.mkdir()
+        self.executable(real / "dotnet", "#!/bin/sh\necho fake-dotnet\n")
+        shim = self.root / "shim"
+        shim.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(shim, target_is_directory=True)
+        with patch.dict(os.environ, PATH=os.pathsep.join((str(alias), str(real)))):
+            pi_phase.shim_environment(shim, 3)
+        for overrides in ([], ["PI_PHASE_ORIGINAL_PATH="]):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(["/usr/bin/env", "-i", f"PATH={shim}", *overrides, "dotnet"],
+                                        capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["fake-dotnet"])
+
     def test_memory_ceiling_config_defaults_and_validation(self):
         options = pi_phase.config(self.config).options
         self.assertEqual(options["rss_cap_mb"], 12288)
