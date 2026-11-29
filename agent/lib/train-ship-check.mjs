@@ -130,7 +130,7 @@ async function checkWorktree(api, manifest) {
   const cleanTrain = !dirty && branch === manifest.train;
   if (!cleanTrain || head !== manifest.head) {
     const hint = cleanTrain && manifest.state === 'open'
-      ? '; if you merged the base manually, restore manifest.head before running `pi-train sync-base`'
+      ? '; merge the base branch with `pi-train sync-base`, which records the new head, not by hand'
       : '';
     throw new TrainError(`train worktree must be clean on manifest.head and the train branch${hint}`);
   }
