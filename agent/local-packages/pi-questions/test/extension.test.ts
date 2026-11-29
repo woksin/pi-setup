@@ -205,17 +205,22 @@ test("update: own open items fully; others may only add links or themselves to c
 	await assert.rejects(a.call({ action: "update", id: "Q-1", title: "late" }), /only open or deferred items can be edited/);
 });
 
-test("comment on any item; withdraw, supersede and close are for the asker only", async t => {
+test("comment on any item; only the asker may withdraw, supersede or close while live", async t => {
 	const { root, home } = env(t);
-	const a = session(t, { root, home, sessionId: "sa", lane: "LANE-A" });
+	const a = session(t, { root, home, sessionId: "sa" });
 	const c = session(t, { root, home, sessionId: "sc", lane: "LANE-C" });
+	await a.start();
 	await a.call({ action: "ask", kind: "question", title: "First topic here" });
 	await a.call({ action: "ask", kind: "question", title: "Entirely other subject" });
 	await a.call({ action: "ask", kind: "fyi", title: "Heads up about nothing" });
 	const cm = await c.call({ action: "comment", id: "Q-1", text: "me too" });
 	assert.equal(cm.details.item.history.at(-1).actor.sessionId, "sc");
 	await assert.rejects(c.call({ action: "comment", id: "Q-1" }), /text is required/);
-	for (const action of ["withdraw", "supersede", "close"]) await assert.rejects(c.call({ action, id: "Q-1", reason: "r", by: "Q-2" }), /only its asker/);
+	for (const params of [
+		{ action: "withdraw", id: "Q-1", reason: "no longer needed" },
+		{ action: "supersede", id: "Q-1", by: "Q-2" },
+		{ action: "close", id: "Q-3", note: "already read" },
+	]) await assert.rejects(c.call(params), /only its asker/);
 	await assert.rejects(a.call({ action: "withdraw", id: "Q-1" }), /reason is required/);
 	await assert.rejects(a.call({ action: "close", id: "Q-1" }), /close applies to answered or decided items, or fyi/);
 	await assert.rejects(a.call({ action: "supersede", id: "Q-1", by: "Q-99" }), /does not exist/);
@@ -226,6 +231,72 @@ test("comment on any item; withdraw, supersede and close are for the asker only"
 	assert.equal((await a.call({ action: "withdraw", id: "Q-2", reason: "gone" })).details.item.status, "withdrawn");
 	assert.equal((await a.call({ action: "close", id: "Q-3" })).details.item.status, "closed"); // fyi
 	await assert.rejects(a.call({ action: "withdraw", id: "Q-3", reason: "x" }), /closed; it cannot become withdrawn/);
+});
+
+test("another session can withdraw an ended asker's question, but cannot close it open or supersede it", async t => {
+	const { root, home } = env(t);
+	const a = session(t, { root, home, sessionId: "sa", lane: "LANE-A" });
+	const c = session(t, { root, home, sessionId: "sc", lane: "LANE-C" });
+	await a.start();
+	await a.call({ action: "ask", kind: "question", title: "Original question" });
+	await c.call({ action: "ask", kind: "question", title: "Separate topic" });
+	await a.shutdown();
+
+	const id = "Q-1";
+	await assert.rejects(c.call({ action: "close", id, note: "already handled" }), /close applies to answered or decided items, or fyi/);
+	await assert.rejects(c.call({ action: "supersede", id, by: "Q-2" }), /only its asker/);
+	await assert.rejects(c.call({ action: "withdraw", id, reason: "  " }), /reason is required/);
+	await c.call({ action: "withdraw", id, reason: "no longer needed" });
+
+	const item = readItem(home, id)!;
+	const entry = item.history.at(-1)!;
+	assert.equal(item.status, "withdrawn");
+	assert.equal(entry.type, "withdrawn");
+	assert.equal(entry.text, "adopted (asker session ended): no longer needed");
+	assert.deepEqual(entry.actor, { kind: "agent", sessionId: "sc", lane: "LANE-C" });
+});
+
+test("a live lane still protects an item after the original asker session ends", async t => {
+	const { root, home } = env(t);
+	const a = session(t, { root, home, sessionId: "sa", lane: "LANE-A" });
+	const a2 = session(t, { root, home, sessionId: "sa2", lane: "LANE-A" });
+	const c = session(t, { root, home, sessionId: "sc", lane: "LANE-C" });
+	await a.start();
+	await a.call({ action: "ask", kind: "fyi", title: "Progress report" });
+	await a.shutdown();
+	await a2.start();
+
+	for (const params of [
+		{ action: "withdraw", reason: "no longer needed" },
+		{ action: "close", note: "already read" },
+	]) await assert.rejects(c.call({ ...params, id: "Q-1" }), /only its asker/);
+	assert.equal(readItem(home, "Q-1")!.status, "open");
+});
+
+test("another session can close an ended asker's eligible item with an audited note", async t => {
+	for (const [kind, command, args] of [
+		["question", "answer", "1 go ahead"],
+		["decision", "decide", "1 a go ahead"],
+		["fyi"],
+	] as const) await t.test(kind, async t => {
+		const { root, home } = env(t);
+		const a = session(t, { root, home, sessionId: "sa" });
+		const c = session(t, { root, home, sessionId: "sc" });
+		await a.start();
+		await a.call({ action: "ask", kind, title: "Ready to close", ...(kind === "decision" && { options: [{ key: "a", text: "Proceed" }] }) });
+		if (command) await a.command(command, args);
+		await a.shutdown();
+
+		const id = "Q-1";
+		await assert.rejects(c.call({ action: "close", id, note: "  " }), /note is required/);
+		await c.call({ action: "close", id, note: "already handled" });
+		const item = readItem(home, id)!;
+		const entry = item.history.at(-1)!;
+		assert.equal(item.status, "closed");
+		assert.equal(entry.type, "closed");
+		assert.equal(entry.text, "adopted (asker session ended): already handled");
+		assert.equal(entry.actor.sessionId, "sc");
+	});
 });
 
 test("Q4: the asker may close its own answered or decided items", async t => {
