@@ -127,8 +127,13 @@ async function checkWorktree(api, manifest) {
   const branch = await gitValue(api, manifest, ['branch', '--show-current']);
   const dirty = await gitValue(api, manifest, ['status', '--porcelain']);
   const head = await gitValue(api, manifest, ['rev-parse', 'HEAD']);
-  const valid = [!dirty, branch === manifest.train, head === manifest.head].every(Boolean);
-  if (!valid) throw new TrainError('train worktree must be clean on manifest.head and the train branch');
+  const cleanTrain = !dirty && branch === manifest.train;
+  if (!cleanTrain || head !== manifest.head) {
+    const hint = cleanTrain && manifest.state === 'open'
+      ? '; if you merged the base manually, restore manifest.head before running `pi-train sync-base`'
+      : '';
+    throw new TrainError(`train worktree must be clean on manifest.head and the train branch${hint}`);
+  }
 }
 
 async function checkBase(api, manifest, options) {
@@ -136,7 +141,7 @@ async function checkBase(api, manifest, options) {
   if (options.allowBehind) return;
   const result = await api.git(manifest.worktree, ['merge-base', '--is-ancestor', manifest.base.ref, manifest.head], { allowFailure: true });
   if (result.status > 1) throw new TrainError(result.stderr || 'cannot check train base ancestry', 2);
-  if (result.status !== 0) throw new TrainError('merge origin/main into the train first');
+  if (result.status !== 0) throw new TrainError(`run \`pi-train sync-base\` to bring the train up to date with ${manifest.base.ref} first`);
 }
 
 async function closedPRs(api, manifest, folded) {
