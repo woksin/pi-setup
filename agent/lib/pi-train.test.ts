@@ -862,6 +862,15 @@ test('sync-base merges the fetched base, checkpoints it and requires fresh Tier 
   assert.equal(await f.invoke(...ship, '--dry-run'), 0, f.errors.join('\n'));
 });
 
+test('ship recommends sync-base after a manual base merge leaves the recorded head behind', async t => {
+  const f = await setupSyncBase(t);
+  const base = await f.advanceBase('base-only.txt');
+  f.git(f.wt, 'merge', '--no-ff', '--no-edit', base);
+
+  assert.equal(await f.invoke('ship', '--dry-run'), 1);
+  assert.match(f.errors.at(-1)!, /\bpi-train sync-base\b/);
+});
+
 test('sync-base is a no-op when the base is already contained', async t => {
   const f = await setupSyncBase(t), prior = await f.read(), before = await readFile(f.path, 'utf8');
   assert.equal(await f.invoke('sync-base'), 0, f.errors.join('\n'));
@@ -990,7 +999,7 @@ test('ship checks PR body before pushing; Cratis check takes precedence over con
 test('ship refuses behind main, reopened PRs, pending steps, dirty worktree and missing labels', async t => {
   const f = await readyToShip(t);
   f.state.ancestor = false;
-  assert.equal(await f.invoke('ship'), 1); assert.match(f.errors.at(-1)!, /merge origin\/main/);
+  assert.equal(await f.invoke('ship'), 1); assert.match(f.errors.at(-1)!, /\bpi-train sync-base\b/);
   f.state.ancestor = true; f.state.pr.state = 'OPEN';
   assert.equal(await f.invoke('ship'), 1); assert.match(f.errors.at(-1)!, /reopened/);
   f.state.pr.state = 'CLOSED'; f.state.dirty = true;
