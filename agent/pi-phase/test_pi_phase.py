@@ -1781,9 +1781,14 @@ class PhaseTests(unittest.TestCase):
                                           state=self.state, configuration=self.config), 0)
             cold.assert_not_called()
 
-    def test_default_queue_timeout_is_120(self):
-        for flags, expected in (([], 120), (["--queue-timeout", "2400"], 2400)):
-            with self.subTest(flags=flags), patch.object(pi_phase, "run", return_value=0) as run:
+    def test_default_queue_timeout_is_120_in_the_foreground_and_1800_in_a_background_job(self):
+        cases = (([], {}, 120), (["--queue-timeout", "2400"], {}, 2400),
+                 ([], {"PI_JOB": "1"}, 1800), (["--queue-timeout", "300"], {"PI_JOB": "1"}, 300))
+        for flags, environ, expected in cases:
+            with self.subTest(flags=flags, environ=environ), patch.dict(os.environ, environ), \
+                    patch.object(pi_phase, "run", return_value=0) as run:
+                if not environ:
+                    os.environ.pop("PI_JOB", None)
                 self.assertEqual(pi_phase.main(
                     ["run", "--kind", "test", "--label", "default", *flags, "--", "synthetic"],
                     state=self.state, configuration=self.config), 0)
