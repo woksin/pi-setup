@@ -519,18 +519,35 @@ function collect(text: string, out: Candidate[]): void {
 	envAssignments(text, out);
 }
 
-// Two readings of a record prefix: the shortest path before a line location (also context lines and
-// single-file `line:`), and the path up to its first colon (also `-H` without line numbers, and paths
-// containing `-digits-`). Paths may contain spaces. NUL record separators (-z/-Z) become newlines.
+// Keep the short location and first-colon readings for ordinary grep records. For refs, colon paths,
+// or log prefixes, also try a later colon before an assignment (including -H without numbering),
+// or the last numbered separator. The lookahead only selects a boundary; collect still judges the field.
 const GREP_PREFIXES = [
 	/(?:(?:[A-Za-z]:[\\/])?[^:\0\r\n]+?[:-])?\d+[:-](?:\d+[:-])?/y,
 	/(?:[A-Za-z]:[\\/])?[^:\0\r\n]+:(?:\d+[:-](?:\d+[:-])?)?/y,
+	/[^:\0\r\n]+:[^\0\r\n]*?:(?=[ \t]*(?:(?:-|export)[ \t]+)?["']?[A-Za-z_$][\w$.-]{0,255}["']?[ \t]*(?:=|:[ \t]))|[^\0\r\n]+[:-]\d+[:-]/y,
 ];
+const GREP_COLOUR = /\x1b\[[\d:;]*[mK]/g;
 
+// Each entry maps the start of a contiguous run in the view to its start in the source.
 interface ContentView { text: string; starts: number[]; sources: number[] }
 
-// The record contents with their prefixes removed, so indentation is the content's own. `starts[i]` is where
-// record i begins in the view and `sources[i]` where that content begins in the original text.
+function grepColourView(text: string): ContentView | undefined {
+	const parts: string[] = [], starts = [0], sources = [0];
+	let source = 0, length = 0;
+	for (const escape of text.matchAll(GREP_COLOUR)) {
+		parts.push(text.slice(source, escape.index));
+		length += escape.index - source;
+		source = escape.index + escape[0].length;
+		starts.push(length);
+		sources.push(source);
+	}
+	if (!source) return undefined;
+	parts.push(text.slice(source));
+	return { text: parts.join(""), starts, sources };
+}
+
+// Removing prefixes restores content indentation. NUL record separators (-z/-Z) become newlines.
 export function grepContentViews(text: string): ContentView[] {
 	const views: ContentView[] = [];
 	for (const prefix of GREP_PREFIXES) {
@@ -555,15 +572,15 @@ export function grepContentViews(text: string): ContentView[] {
 			if (next[0] === "\0") changed = true;
 			record = end + 1;
 		}
-		if (changed) views.push({ text: parts.join(""), starts, sources });
+		if (changed && !views.some(view => view.sources.every((source, i) => source === sources[i]))) {
+			views.push({ text: parts.join(""), starts, sources });
+		}
 	}
 	return views;
 }
 
-function viewCandidates(view: ContentView, out: Candidate[]): void {
-	const found: Candidate[] = [];
-	collect(view.text, found);
-	// Positions map back within their record; an end is mapped from its last character.
+function mapViewCandidates(view: ContentView, found: readonly Candidate[], out: Candidate[]): void {
+	// Map an end from its last character, leaving any removed prefix or escape after it intact.
 	const source = (position: number): number => {
 		let low = 0, high = view.starts.length - 1;
 		while (low < high) {
@@ -578,6 +595,27 @@ function viewCandidates(view: ContentView, out: Candidate[]): void {
 	}
 }
 
+function collectSearchViews(text: string, out: Candidate[]): void {
+	const colour = grepColourView(text);
+	const visible = colour?.text ?? text;
+	const candidates: Candidate[] = colour ? [] : out;
+	collect(visible, candidates);
+	// Search records can hide fields behind a prefix. Scan the record contents and map through
+	// both views before applying spans to the original, formatted text.
+	for (const view of grepContentViews(visible)) {
+		const found: Candidate[] = [];
+		collect(view.text, found);
+		mapViewCandidates(view, found, candidates);
+	}
+	if (colour) mapViewCandidates(colour, candidates, out);
+}
+
+function allowlisted(text: string, { start, end }: Candidate, patterns: readonly RegExp[]): boolean {
+	if (!patterns.length) return false;
+	const value = text.slice(start, end).replace(GREP_COLOUR, "");
+	return patterns.some(pattern => pattern.test(value));
+}
+
 export function scan(text: string, allowlist: readonly string[] = [], options: ScanOptions = {}): Scan {
 	const result: Scan = { text, kinds: [], count: 0, skipped: false };
 	if (options.diagnostics) result.findings = [];
@@ -588,10 +626,7 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 	const out = outboundMarkers(text, options.mode);
 	const protectedSpans = options.mode === "outbound" ? []
 		: [...text.matchAll(/\[REDACTED:[A-Za-z0-9-]{1,64}\]/g)].map(m => ({ start: m.index, end: m.index + m[0].length }));
-	collect(text, out);
-	// grep/rg records put `path:line:` (or context `path-line-`) before the content, which hides the
-	// content's own fields. Also scan the record contents without those prefixes.
-	for (const view of grepContentViews(text)) viewCandidates(view, out);
+	collectSearchViews(text, out);
 	const allowed: RegExp[] = [];
 	for (const pattern of options.mode === "outbound" ? [] : allowlist) { try { allowed.push(new RegExp(pattern)); } catch { /* invalid exemptions do not allow anything */ } }
 	// Prefer the whole containing value, then the more specific earlier recognizer on ties.
@@ -612,7 +647,7 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 			covering.coarse ||= coarse;
 			continue;
 		}
-		if (allowed.some(pattern => pattern.test(text.slice(candidate.start, candidate.end)))) {
+		if (allowlisted(text, candidate, allowed)) {
 			allowedUntil = Math.max(allowedUntil, candidate.end);
 			continue;
 		}
