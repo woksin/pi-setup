@@ -56,7 +56,7 @@ for (const op of [
   put(manifestPath(pi), JSON.stringify(manifest));
   const removed = { packages: ["npm:user-choice@1"] };
   pinPackages(removed, pi);
-  assert.ok(!removed.packages.some(p => p.includes("pi-orch")));
+  assert.ok(!removed.packages.some(p => typeof p === "string" && p.includes("pi-orch")));
   assert.ok(removed.packages.includes("npm:@woksin/pi-jobs@0.5.0"), "new packages are still adopted");
   const present = { packages: ["npm:user-choice@1", "npm:@woksin/pi-orch@0.1.0", "npm:other@2"] };
   const ops = pinPackages(present, pi);

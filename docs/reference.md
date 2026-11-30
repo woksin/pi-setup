@@ -136,7 +136,9 @@ The `prompt-floor` extension measures the fixed prompt each turn starts from (sy
 
 ### Browser gate
 
-The `browser-gate` extension hides the ~35 pi-browser-use `browser_*` tool schemas (a large share of the tool floor; `/floor` shows "Active tools by prefix" and "All registered tools by prefix") until the model calls the `browser_enable` loader, like pi-web-access's `web_enable`. The tools appear on the next model request and stay enabled for the session (including resume). Enabling mid-conversation changes the tool set, which can cost one prompt-cache miss on some models. The browser runtime still starts; only prompt bytes are saved. Subagents whose `extensions:` list names `pi-browser-use` without `browser-gate` keep the tools eager.
+The `browser-gate` extension starts pi-browser-use only when the model calls `browser_enable` or a resumed transcript shows browser tool use. The `browser_*` tools appear on the next model request and stay enabled for the session. Enabling mid-conversation changes the tool set, which can cost one prompt-cache miss on some models. Subagents without `browser-gate` do not load the browser tools.
+
+In `~/.pi/agent/settings.json`, use `{ "source": "npm:pi-browser-use", "extensions": [] }` in `packages` to prevent Pi from loading the extension directly while keeping the package's skills. The installer writes this entry and upgrades unfiltered entries when the web component is on. If updating settings by hand, replace the old string entry rather than adding a duplicate, then restart Pi.
 
 - **Opt out:** `PI_BROWSER_GATE=off`, or `~/.pi/agent/browser-gate.json` containing `{ "mode": "eager" }` (`PI_BROWSER_GATE_FILE` overrides the path). The env var (`on`/`off`) beats the file; default is gated.
 

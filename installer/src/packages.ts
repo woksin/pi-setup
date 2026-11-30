@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { readManifest } from "./manifest.ts";
-import { deepEqual } from "./settings.ts";
+import { deepEqual, packageSource } from "./settings.ts";
 import type { JsonOp } from "./types.ts";
 import type { DoctorCheck } from "./doctor.ts";
 
@@ -58,10 +58,6 @@ export function npmPackageCheck(spec: string, piDir: string): DoctorCheck | unde
   return { id, title: id, status: PINNED_PACKAGES.some(p => p.name === name) ? "fail" : "warn", detail, fix: `pi install ${spec}` };
 }
 
-function packageSource(value: unknown): string {
-  if (typeof value === "string") return value;
-  return typeof value === "object" && value !== null && "source" in value && typeof value.source === "string" ? value.source : "";
-}
 function refersTo(value: unknown, name: string, piDir: string): boolean {
   const source = packageSource(value);
   if (source === `npm:${name}` || source.startsWith(`npm:${name}@`)) return true;
