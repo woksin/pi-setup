@@ -4786,6 +4786,10 @@ def bounded(value, name, approved):
     return value
 
 
+FOREGROUND_QUEUE_TIMEOUT_S = 120
+BACKGROUND_QUEUE_TIMEOUT_S = 1800
+
+
 def queue_timeout_note(timeout):
     note(f"queue timeout ({timeout:g}s); command not started")
     note("not a failed command/test attempt. Do not loop short requeues; check pi-phase status once.")
@@ -4912,6 +4916,12 @@ def fast_timeout(args, budget):
         note("fast-lane phase exceeded its budget; rerun normally; this command family now queues")
     if getattr(args, "ledger", None):
         args.ledger.record["fastBudgetExceeded"] = True
+
+
+def default_queue_timeout(environ=None):
+    """A background job (pi-jobs sets PI_JOB=1) costs the agent nothing while it waits, so it waits longer by default."""
+    environ = os.environ if environ is None else environ
+    return BACKGROUND_QUEUE_TIMEOUT_S if environ.get("PI_JOB") == "1" else FOREGROUND_QUEUE_TIMEOUT_S
 
 
 def run(args, state, configuration, output=None):
@@ -5453,7 +5463,9 @@ def main(argv=None, *, state=None, configuration=None):
     runner.add_argument("--stack", type=stack_name, help="override inferred ledger stack")
     runner.add_argument("--priority", choices=tuple(PRIORITIES), default="normal")
     runner.add_argument("--timeout", type=float, default=None, help="execution seconds (default 300 build/test/integration, 120 ci)")
-    runner.add_argument("--queue-timeout", type=float, default=120, help="separate permit wait in seconds")
+    runner.add_argument("--queue-timeout", type=float, default=None,
+                        help=f"separate permit wait in seconds (default {FOREGROUND_QUEUE_TIMEOUT_S:g}; "
+                             f"{BACKGROUND_QUEUE_TIMEOUT_S:g} in a background job)")
     runner.add_argument("--approved-long-timeout", action="store_true", help="declare explicit user approval for execution >600 seconds")
     runner.add_argument("--profile", choices=PROFILES, default="full",
                         help="iterate: no analyzers/style enforcement for dotnet build/test (never ship evidence); default full")
@@ -5526,6 +5538,8 @@ def main(argv=None, *, state=None, configuration=None):
             return revoke_priority(state)
         if args.timeout is None:
             args.timeout = 120 if args.kind == "ci" else 300
+        if args.queue_timeout is None:
+            args.queue_timeout = default_queue_timeout()
         if args.log is not None:
             log_path = Path(args.log).resolve()
             log_path.parent.mkdir(parents=True, exist_ok=True)
