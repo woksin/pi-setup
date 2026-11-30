@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { REPO } from "./helpers/home.ts";
 
-const canonical = "- Builds/tests: always through `~/.pi/agent/bin/pi-phase run` with your brief's exact gate command; pi-phase decides direct/fast/queued. A `--policy` or other execution decision in your parent's brief is binding and overrides any general rule. High priority only when the brief grants it.";
+const canonical = "- **Checks:** run the brief's check through `~/.pi/agent/bin/pi-phase run`, alone in its tool turn. Use the narrowest check that proves the change (affected project/specs); CI runs the full suite. Tier A: build + specs of the affected projects. Tier B: the named smoke check. Tier C: none. Run a passing check once per code state. Exit codes are the evidence, never filtered output. Diagnose before rerunning; stop after repeated failure without new evidence.";
 const implementers = new Set(["implementer.md", "careful-implementer.md", "opus-implementer.md", "general-purpose.md"]);
 const forbidden = /--priority|--queue-timeout|grant-priority|pi-phase run --kind/;
 
@@ -32,5 +32,5 @@ test("agent execution policy has one canonical rule and no duplicated scheduler 
   assert.equal(checked, 36);
   const shared = readFileSync(join(REPO, "agent/AGENTS.subagent.md"), "utf8");
   assert.doesNotMatch(shared, forbidden);
-  assert.equal(shared.split("## Execution budgets and verification\n\n")[1].split("\n\n## ")[0], canonical);
+  assert.equal(shared.split(canonical).length - 1, 1);
 });

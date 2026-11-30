@@ -44,7 +44,7 @@ describe("non-service components", () => {
     assert.ok(!existsSync(join(b.pi, "extensions/cratis-cli-guard.ts")));
     assert.ok(!existsSync(join(b.pi, "agents/cratis-cli.md")));
     assert.ok(!existsSync(join(b.pi, "profiles/balanced/agents/cratis-cli.md")));
-    assert.ok(!read(b, "AGENTS.md").includes("## Cratis repositories"));
+    assert.ok(!read(b, "AGENTS.md").includes("## Two kinds of Cratis work"));
     assert.ok(!read(b, "AGENTS.md").includes("## CodeScene Code Health"));
     assert.ok(!read(b, "agents/Explore.md").includes("cratis-cli-guard"));
     assert.match(read(b, "agents/general-purpose.md"), /^extensions:.*pi-mcp-adapter\b(?!.*pi-browser-use).*$/m);
@@ -72,7 +72,7 @@ describe("non-service components", () => {
     const b = box();
     assert.equal(await run(b, "--with", "cratis", "--with", "codescene", "--with", "web"), 0, b.err.join("\n"));
     assert.ok(existsSync(join(b.pi, "extensions/cratis-cli-guard.ts")));
-    assert.ok(read(b, "AGENTS.md").includes("## Cratis repositories"));
+    assert.ok(read(b, "AGENTS.md").includes("## Two kinds of Cratis work"));
     assert.equal(JSON.parse(read(b, "mcp-adapter.json")).mcpServers.codescene.command, "/stub/cs-mcp");
     assert.ok(read(b, "settings.json").includes("npm:pi-web-access"));
     assert.ok(b.out.some((l) => l.startsWith("CodeScene: set CS_ACCESS_TOKEN")));
