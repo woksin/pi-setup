@@ -110,15 +110,25 @@ function session(opts: { hasUI?: boolean; tokens?: number; model?: typeof A; tar
 	const notices: [string, string][] = [];
 	const switched: any[] = [];
 	const prompts: string[] = [];
+	const messages: any[] = [];
+	const sent: { message: any; options: any }[] = [];
 	const widgets: [string, string[] | undefined][] = [];
 	const appended: any[] = [];
 	const gates: (() => void)[] = [];
 	const ctx: any = {
 		isIdle: () => true,
+		hasPendingMessages: () => false,
 		hasUI: opts.hasUI ?? false,
 		model: opts.model ?? A,
 		ui: { notify: (t: string, ty: string) => notices.push([t, ty]), setWidget: (k: string, l: string[] | undefined) => widgets.push([k, l]) },
-		sessionManager: { getBranch: () => appended.map(a => ({ type: "custom", customType: a.type, data: a.data })), getSessionId: () => "sid" },
+		sessionManager: {
+			getBranch: () => [
+				...messages.map(message => ({ type: "message", message })),
+				...appended.map(a => ({ type: "custom", customType: a.type, data: a.data })),
+			],
+			getSessionId: () => "sid",
+			getLeafId: () => String(messages.length),
+		},
 		getContextUsage: () => (opts.tokens === undefined ? undefined : { tokens: opts.tokens }),
 		modelRegistry: { find: (p: string, id: string) => [A, C, K, opts.target ? { ...B, ...opts.target } : B].find(m => m.provider === p && m.id === id) },
 	};
@@ -126,6 +136,7 @@ function session(opts: { hasUI?: boolean; tokens?: number; model?: typeof A; tar
 		on: (name: string, h: any) => { handlers[name] = h; },
 		registerCommand: (name: "provider-restore", command: any) => { commands[name] = command; },
 		sendUserMessage: (text: string) => { prompts.push(text); },
+		sendMessage: (message: any, options: any) => { sent.push({ message, options }); },
 		appendEntry: (type: typeof ORIGINAL_ENTRY, data: OriginalEntryData) => { appended.push({ type, data }); },
 		getThinkingLevel: () => "off",
 		setThinkingLevel: () => {},
@@ -144,10 +155,11 @@ function session(opts: { hasUI?: boolean; tokens?: number; model?: typeof A; tar
 		entries: [{ type: "message", id: "m0" }],
 		messageEntryId: "m1",
 	}, ctx);
-	return { fire, notices, switched, prompts, ctx, widgets, appended, gates,
+	return { fire, notices, switched, prompts, ctx, widgets, appended, gates, messages, sent,
+		project: () => handlers.context({ messages }, ctx),
 		select: (model: { provider: string; id: string }, source = "set") => { ctx.model = model; return handlers.model_select({ source, model }, ctx); },
 		restore: (args = "") => commands["provider-restore"].handler(args, ctx),
-		boundary: (name = "turn_start") => handlers[name]({}, ctx),
+		boundary: (name = "turn_start", event = {}) => handlers[name](event, ctx),
 	};
 }
 const marks = () => JSON.parse(readFileSync(stateFile, "utf8"));
@@ -819,4 +831,232 @@ test("a headless root (-p/RPC, first session in the process) also passes its pin
 	await child.boundary("session_start");
 	await child.fire("429 rate_limit_error");
 	assert.equal(child.switched.length, 0);
+});
+
+test("reactive fallback reuses one brief through a failed request and subsequent tool work", async () => {
+	const s = session();
+	const ask = { role: "user", content: "Repair the failing formatter check." };
+	const plan = { role: "assistant", stopReason: "toolUse", content: [
+		{ type: "text", text: "I'll inspect the fixture first." },
+		{ type: "thinking", thinking: "private reasoning must not be copied" },
+	] };
+	const result = { role: "toolResult", content: [{ type: "text", text: "tool result must not be copied" }] };
+	s.messages.push(ask, plan, result);
+	await s.fire("429");
+	await s.boundary("agent_start"); // pi retries after the switch
+	const { messages: [brief, ...history] } = await s.project();
+	assert.equal(brief.customType, "provider-fallback-brief");
+	assert.deepEqual(history, [ask, plan, result]);
+	assert.match(brief.content, /Repair the failing formatter check/);
+	assert.match(brief.content, /inspect the fixture first/);
+	assert.doesNotMatch(brief.content, /must not be copied/);
+	// A retryable error on the destination must not consume the request-only brief.
+	assert.equal(await s.fire("Connection reset", { provider: B.provider, model: B.id }), undefined);
+	await s.boundary("agent_start");
+	assert.deepEqual((await s.project()).messages, [brief, ...s.messages]);
+	s.messages.push({ role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "I found the fixture; now running the formatter." }] }, result);
+	assert.deepEqual((await s.project()).messages, [brief, ...s.messages]);
+	assert.equal(await s.boundary("agent_before_settle"), undefined);
+	await s.boundary("agent_settled");
+	assert.equal(await s.project(), undefined);
+	assert.deepEqual(s.sent, []);
+});
+
+test("non-retryable fallback reuses its brief through the existing settle continuation", async () => {
+	const s = session();
+	await s.fire("usage limit reached");
+	const entries: unknown[] = [];
+	assert.deepEqual(await s.boundary("agent_before_settle", { entries }), { entries, continue: true });
+	await s.boundary("agent_start");
+	const [brief] = (await s.project()).messages;
+	assert.equal(brief.customType, "provider-fallback-brief");
+	s.messages.push({ role: "assistant", provider: B.provider, model: B.id, stopReason: "stop", content: [{ type: "text", text: "All targeted checks passed." }] });
+	assert.deepEqual((await s.project()).messages, [brief, ...s.messages]);
+	assert.equal(await s.boundary("agent_before_settle", { entries }), undefined);
+	await s.boundary("agent_settled");
+	assert.equal(await s.project(), undefined);
+	assert.deepEqual(s.sent, []);
+});
+
+test("preemptive fallback briefs pending work but not an idle startup", async () => {
+	for (const pending of [false, true]) {
+		writeFileSync(stateFile, JSON.stringify({ "anthropic/a": { until: hour(), since: 0 } }));
+		const s = session();
+		await s.boundary(pending ? "before_agent_start" : "session_start");
+		assert.deepEqual(s.switched, [B]);
+		const first = await s.project();
+		assert.equal(first?.messages[0]?.customType, pending ? "provider-fallback-brief" : undefined);
+		assert.deepEqual(await s.project(), first);
+		await s.boundary("agent_settled");
+		assert.equal(await s.project(), undefined);
+		assert.deepEqual(s.sent, []);
+	}
+});
+
+test("the brief bounds history and omits sensitive conversational excerpts", async () => {
+	const s = session();
+	s.messages.push(
+		{ role: "user", content: "Use this API key: hidden-short-value" },
+		{ role: "assistant", content: [{ type: "text", text: "A long previous plan. ".repeat(100) }] },
+	);
+	await s.fire("429");
+	const brief = (await s.project()).messages[0].content;
+	assert.doesNotMatch(brief, /hidden-short-value/);
+	assert.match(brief, /A long previous plan/);
+	assert.ok(brief.length < 1200);
+});
+
+test("a long source path is kept but an opaque token inside a path is not", async () => {
+	const s = session();
+	const sourcePath = "./src/runtime/extensions/provider-fallback-continuation.test.ts";
+	const opaque = "QcLj7WqgBN08PGOSfKBMcb56WmQb8HEDW";
+	s.messages.push(
+		{ role: "user", content: `Check ${sourcePath}.` },
+		{ role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: `Looked at /tmp/assets/${opaque}.txt` }] },
+	);
+	await s.fire("429");
+	const [{ content }] = (await s.project()).messages;
+	assert.ok(content.includes(sourcePath));
+	assert.ok(!content.includes(opaque));
+});
+
+async function settleAfterFallback(s: ReturnType<typeof session>, text: string) {
+	await s.fire("429");
+	await s.boundary("agent_start");
+	const [brief] = (await s.project()).messages;
+	s.messages.push({ role: "assistant", provider: B.provider, model: B.id, stopReason: "stop", content: [{ type: "text", text }] });
+	await s.boundary("agent_settled");
+	return brief;
+}
+
+test("fallback nudges once after the default 90-second grace on an announced next step", async t => {
+	const tick = recoveryClock(t);
+	const s = session();
+	await settleAfterFallback(s, "I found the typo. Next I will update the fixture.");
+	await tick(89_000);
+	assert.deepEqual(s.sent, []);
+	await tick(1_000);
+	assert.equal(s.sent.length, 1);
+	assert.equal(s.sent[0].message.customType, "provider-fallback-nudge");
+	assert.deepEqual(s.sent[0].options, { triggerTurn: true });
+	await s.boundary("agent_settled");
+	await tick(90_000);
+	assert.equal(s.sent.length, 1);
+});
+
+test("fallback continues and nudges when the context cannot report pending messages", async t => {
+	const tick = recoveryClock(t);
+	const s = session();
+	delete s.ctx.hasPendingMessages;
+	await s.boundary("session_start");
+	await settleAfterFallback(s, "Next I will update the fixture.");
+	await tick(90_000);
+	assert.equal(s.sent[0]?.message.customType, "provider-fallback-nudge");
+});
+
+test("the custom nudge turn carries the same brief and cannot schedule another nudge", async t => {
+	const tick = recoveryClock(t);
+	const s = session();
+	const brief = await settleAfterFallback(s, "I'll now inspect the fixture.");
+	await tick(90_000);
+	assert.equal(s.sent.length, 1);
+	const message = { ...s.sent[0].message, role: "custom", timestamp: Date.now() };
+	await s.boundary("before_agent_start", { messageType: "custom", message });
+	await s.boundary("agent_start");
+	s.messages.push(message);
+	assert.deepEqual((await s.project()).messages, [brief, ...s.messages]);
+	s.messages.push({ role: "assistant", provider: B.provider, model: B.id, stopReason: "stop", content: [{ type: "text", text: "Next I will run the formatter." }] });
+	await s.boundary("agent_settled");
+	assert.equal(await s.project(), undefined);
+	await tick(90_000);
+	assert.equal(s.sent.length, 1);
+});
+
+test("a stale context when the nudge timer fires ends the episode without sending", async t => {
+	const tick = recoveryClock(t);
+	const s = session();
+	await settleAfterFallback(s, "I'll now inspect the fixture.");
+	s.ctx.isIdle = () => { throw new Error("stale context"); };
+	await tick(90_000);
+	assert.deepEqual(s.sent, []);
+	assert.equal(await s.project(), undefined);
+});
+
+test("fallback nudges after configurable grace on a routine question or an unfinished checklist", async t => {
+	const tick = recoveryClock(t);
+	writeConfig({ ...CONFIG, idleNudgeGraceSeconds: 3 });
+	for (const text of ["Should I use a mock or a fixture for the test?", "Working checklist:\n- [x] Fix typo\n- [ ] Run test"]) {
+		writeFileSync(stateFile, "{}");
+		const s = session();
+		await settleAfterFallback(s, text);
+		await tick(3_000);
+		assert.equal(s.sent.length, 1, text);
+	}
+});
+
+test("completion, human-only questions and legitimate waiting do not trigger a nudge", async t => {
+	const tick = recoveryClock(t);
+	for (const text of [
+		"Done. All targeted checks passed.",
+		"Next: no further work.",
+		"Should I use the production credentials for the smoke test?",
+		"The watch is armed. Next I will run the smoke test when the child finishes.",
+		"Should we proceed?",
+	]) {
+		writeFileSync(stateFile, "{}");
+		const s = session();
+		await settleAfterFallback(s, text);
+		await tick(90_000);
+		assert.deepEqual(s.sent, [], text);
+	}
+});
+
+test("input, manual model choice, abort, shutdown and queued work suppress an armed nudge", async t => {
+	const tick = recoveryClock(t);
+	const interrupts: Record<string, (s: ReturnType<typeof session>) => unknown> = {
+		input: s => s.boundary("input"),
+		"manual model choice": s => s.select(C),
+		abort: s => s.boundary("agent_settled", { aborted: true }),
+		shutdown: s => s.boundary("session_shutdown"),
+		"queued work": s => { s.ctx.hasPendingMessages = () => true; },
+		"branch change": s => s.boundary("session_tree"),
+	};
+	for (const [name, interrupt] of Object.entries(interrupts)) {
+		writeFileSync(stateFile, "{}");
+		const s = session();
+		await settleAfterFallback(s, "I'll now inspect the fixture.");
+		await interrupt(s);
+		await tick(90_000);
+		assert.deepEqual(s.sent, [], name);
+	}
+});
+
+test("the brief lists only bounded, live work owned by this session", async t => {
+	const globals = globalThis as Record<symbol, unknown>;
+	const jobs = Symbol.for("pi-jobs.sessionOwners.v2");
+	const agents = Symbol.for("pi-subagents:manager");
+	const previous = [globals[jobs], globals[agents]];
+	t.after(() => {
+		for (const [i, key] of [jobs, agents].entries()) {
+			if (previous[i] === undefined) delete globals[key];
+			else globals[key] = previous[i];
+		}
+	});
+	globals[jobs] = new Map([
+		["sid", { version: 2, manager: { list: () => [
+			{ id: "j1", status: "running", kind: "watch", label: "Fixture watch" },
+			{ id: "j2", status: "succeeded", kind: "command", label: "Finished job" },
+			{ id: "j3", status: "running", kind: "command", label: "token=private-value" },
+		] } }],
+	]);
+	globals[agents] = { getRecord: (id: string) => ({
+		status: "running", rootSessionId: id === "mine" ? "sid" : "other", handle: id === "mine" ? "Reviewer" : "Unrelated child",
+	}) };
+	const s = session();
+	s.messages.push(...["mine", "other"].map(agentId => ({ role: "toolResult", toolName: "Agent", details: { agentId } })));
+	await s.fire("429");
+	const { content } = (await s.project()).messages[0];
+	assert.match(content, /Fixture watch/);
+	assert.match(content, /Reviewer/);
+	assert.doesNotMatch(content, /Finished job|private-value|Unrelated child/);
 });

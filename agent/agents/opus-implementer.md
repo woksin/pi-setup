@@ -5,7 +5,7 @@ description: Implementation worker (Claude Fable 5.2, medium) for work where the
 color: magenta
 model: anthropic/claude-fable-5-2
 thinking: medium
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter, pi-browser-use]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false
 prompt_mode: replace
 ---

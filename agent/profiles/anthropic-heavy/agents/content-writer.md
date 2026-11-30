@@ -5,9 +5,8 @@ description: 'Content writer (Claude Opus 5.5, medium) for LinkedIn posts, blog 
 color: pink
 model: anthropic/claude-opus-5-5
 thinking: medium
-tools: read, write, edit, grep, find, ls, ext:dist
-extensions: [kill-guard, dist, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
-# pi-web-access declares its entry as "./dist", so pi-subagents names it "dist" (not "pi-web-access").
+tools: read, write, edit, grep, find, ls, ext:pi-web-access
+extensions: [kill-guard, pi-web-access, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: true
 prompt_mode: append
 ---

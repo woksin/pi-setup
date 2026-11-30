@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -56,11 +56,15 @@ describe("non-service components", () => {
     assert.equal(m?.components?.cratis.on, false);
   });
 
-  test("web on (default): agents list pi-mcp-adapter and pi-browser-use", async () => {
+  test("web on (default): browser is available to the main session but not subagents", async () => {
     const b = box();
     assert.equal(await run(b), 0, b.err.join("\n"));
+    assert.ok(JSON.parse(read(b, "settings.json")).packages.includes("npm:pi-browser-use"));
     for (const n of ["general-purpose", "careful-implementer", "implementer", "opus-implementer"]) {
-      assert.match(read(b, `agents/${n}.md`), /^extensions:.*pi-mcp-adapter, pi-browser-use\]/m, n);
+      assert.match(read(b, `agents/${n}.md`), /^extensions:.*\bpi-mcp-adapter\b/m, n);
+    }
+    for (const file of readdirSync(join(b.pi, "agents")).filter((name) => name.endsWith(".md"))) {
+      assert.doesNotMatch(read(b, `agents/${file}`), /^extensions:.*\bpi-browser-use\b/m, file);
     }
   });
 
