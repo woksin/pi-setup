@@ -15,6 +15,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from weakref import ref
 
 import pi_phase
 from phase_test_support import held_job, wait_seconds
@@ -756,6 +757,29 @@ class PhaseTests(unittest.TestCase):
         self.configure(skip_passed_integration=True)
         self.assertEqual(self.repeat_state(kind="integration")[0], 0)
         self.assertEqual(self.repeat_state(kind="ci")[0], 125)
+
+    def test_startup_drops_ledgers_before_waiting(self):
+        self.passed_state(runS=3)
+        failed = self.passed_state(outcome="failed", runS=5)
+        load_history = pi_phase.load_history
+        history_refs = []
+
+        def track_history(state):
+            history = load_history(state)
+            history_refs.append(ref(history))
+            return history
+
+        def check_wait_boundary(worktree, deadline, cancelled, ledger):
+            self.assertEqual(ledger.record["retryOf"], failed["ts"])
+            self.assertEqual((ledger.record["expectedS"], ledger.record["expectedBasis"]), (3, "exact"))
+            self.assertEqual((len(ledger.records), history_refs[0]() is None), (0, True))
+            return 75
+
+        with patch.object(pi_phase, "git_state", return_value=("a" * 40, "clean")), \
+                patch.object(pi_phase, "load_history", new=track_history), \
+                patch.object(pi_phase.WorktreeAdmission, "acquire", new=check_wait_boundary):
+            self.assertEqual(pi_phase.main(["run", "--kind", "test", "--label", "repeat", "--rerun", "--", "true"],
+                                           state=self.state, configuration=self.config), 75)
 
     def test_sync_snapshot_is_before_queue_and_reused(self):
         self.state.mkdir()

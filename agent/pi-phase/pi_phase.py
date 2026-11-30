@@ -616,7 +616,8 @@ class PhaseLedger:
         if not self.snapshot_ready or self.record["dirty"] is None:
             return None, None
         try:
-            records, _ = read_ledger(state, days=14)
+            # Exact-state dedupe, retries and cross-worktree dedupe all require the same kind.
+            records, _ = read_ledger(state, days=14, kind=self.record["kind"])
         except (OSError, ValueError):
             return None, None  # Unreadable history must not prevent execution.
         self.records = records
@@ -4840,6 +4841,39 @@ def prepare_policy(state, args, options, fingerprint, history=None, identity=Non
                 pass  # Shadow telemetry must never affect admission.
 
 
+def startup_deduped(state, args, options, ledger):
+    try:
+        passed, failed = ledger.passed_state(state)
+        retry = ledger.retry_of()
+        if retry:
+            ledger.record["retryOf"] = retry
+        warn_repeat_failure(failed)
+        if args.rerun or os.environ.get("PI_PHASE_NO_SKIP") == "1":
+            return False
+        if passed and args.kind != "ci" and (args.kind != "integration" or options["skip_passed_integration"]):
+            note(f"skipped: this exact state already passed at {passed['ts']} "
+                 f"(kind={args.kind} label={passed['label']}"
+                 f"{' (label differs)' if passed['label'] != args.label else ''} head={passed['head'][:7]} "
+                 f"run={passed['runS']:g}s); pass --rerun to run again")
+            ledger.outcome("skipped")
+            return True
+        if options["skip_cross_worktree"] and args.kind in ("build", "test"):
+            if ledger.record["dirty"] is None and ledger.record["head"] is not None:
+                note("tree state too large to hash; not deduplicating")
+            other = ledger.cross_worktree_passed()
+            if other:
+                note(f"skipped: an identical gate already passed in {other.get('cwd')} at {other['ts']} "
+                     f"(kind={args.kind} head={other['head'][:7]} run={other['runS']:g}s); "
+                     "pass --rerun to run again")
+                ledger.record["dedupedFrom"] = other["ts"]
+                ledger.outcome("skipped")
+                return True
+        return False
+    finally:
+        # Only startup dedupe and retry attribution need the decoded ledger.
+        ledger.records.clear()
+
+
 def phase_candidates(state, args, context):
     heavy, integration, identity, token = context
     if args.policy == "direct" and args.kind != "ci":
@@ -4978,35 +5012,12 @@ def run(args, state, configuration, output=None):
         history = load_history(state)
         prepare_policy(state, admission_args, options, fingerprint, history, identity, warm=warm)
         light_proven = proven_light(admission_args, original_command, history, fingerprint)
+        del history  # Only the derived policy, estimates, telemetry and light proof are needed to wait.
         if ledger:
             ledger.failure_categories = options["failure_categories"]
             ledger.prepare_snapshot()
-            passed, failed = ledger.passed_state(state)
-            retry = ledger.retry_of()
-            if retry:
-                ledger.record["retryOf"] = retry
-            warn_repeat_failure(failed)
-            if (not args.rerun and os.environ.get("PI_PHASE_NO_SKIP") != "1" and args.kind != "ci"
-                    and (args.kind != "integration" or options["skip_passed_integration"])):
-                if passed:
-                    note(f"skipped: this exact state already passed at {passed['ts']} "
-                         f"(kind={args.kind} label={passed['label']}"
-                         f"{' (label differs)' if passed['label'] != args.label else ''} head={passed['head'][:7]} "
-                         f"run={passed['runS']:g}s); pass --rerun to run again")
-                    ledger.outcome("skipped")
-                    return 0
-            if (options["skip_cross_worktree"] and not args.rerun and os.environ.get("PI_PHASE_NO_SKIP") != "1"
-                    and args.kind in ("build", "test")):
-                if ledger.record["dirty"] is None and ledger.record["head"] is not None:
-                    note("tree state too large to hash; not deduplicating")
-                other = ledger.cross_worktree_passed()
-                if other:
-                    note(f"skipped: an identical gate already passed in {other.get('cwd')} at {other['ts']} "
-                         f"(kind={args.kind} head={other['head'][:7]} run={other['runS']:g}s); "
-                         "pass --rerun to run again")
-                    ledger.record["dedupedFrom"] = other["ts"]
-                    ledger.outcome("skipped")
-                    return 0
+            if startup_deduped(state, args, options, ledger):
+                return 0
         queued = time.monotonic()
         light_queue = LightQueue(queued, args.queue_timeout, light_proven)
         worktree.light_queue = light_queue
