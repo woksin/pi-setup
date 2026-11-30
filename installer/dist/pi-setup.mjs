@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 05fc2f41f06bbeaafb4adbb5f50d8386921aaa018d8624fcbdb925e2b67c0391
+// pi-setup-source-sha256: 9a8052a39d55482f664a04760cc9e3f01b35f7866033d5cadb30f3580bac5f5f
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -220,6 +220,32 @@ function canonical(value) {
     return Object.fromEntries(Object.entries(value).sort(([x], [y2]) => x < y2 ? -1 : 1).map(([k, v]) => [k, canonical(v)]));
   }
   return value;
+}
+function packageSource(value) {
+  if (typeof value === "string") return value;
+  return typeof value === "object" && value !== null && "source" in value && typeof value.source === "string" ? value.source : "";
+}
+function undo(data, op) {
+  if (op.op === "set") {
+    if (!(op.key in data) || !deepEqual(data[op.key], op.after)) return false;
+    if (op.before.present) data[op.key] = op.before.value;
+    else delete data[op.key];
+    return true;
+  }
+  return undoArray(data, op);
+}
+function undoArray(data, op) {
+  const list = data[op.key];
+  if (!Array.isArray(list)) return true;
+  if (op.op === "array-replace") {
+    const at2 = list.findIndex((v) => deepEqual(v, op.after));
+    if (at2 >= 0) list.splice(at2, 1, op.before);
+    return true;
+  }
+  const at = list.findIndex((v) => deepEqual(v, op.value));
+  if (at >= 0) list.splice(at, 1);
+  if (op.keyCreated && list.length === 0) delete data[op.key];
+  return true;
 }
 var LOGIN, FORBIDDEN_ROOT, PLACEHOLDER_LOGIN;
 var init_settings = __esm({
@@ -6939,10 +6965,6 @@ function npmPackageCheck(spec, piDir) {
   const detail = version3 ? `${spec}: installed ${version3}, expected ${expected}` : `${spec} is missing`;
   return { id, title: id, status: PINNED_PACKAGES.some((p) => p.name === name) ? "fail" : "warn", detail, fix: `pi install ${spec}` };
 }
-function packageSource(value) {
-  if (typeof value === "string") return value;
-  return typeof value === "object" && value !== null && "source" in value && typeof value.source === "string" ? value.source : "";
-}
 function refersTo(value, name, piDir) {
   const source = packageSource(value);
   if (source === `npm:${name}` || source.startsWith(`npm:${name}@`)) return true;
@@ -7783,7 +7805,7 @@ function currentState(ctx) {
   return {
     cratis: existsSync29(join55(piDir, "extensions", "cratis-cli-guard.ts")),
     codescene: typeof servers === "object" && servers !== null && "codescene" in servers,
-    web: Array.isArray(packages2) && packages2.some((p) => WEB_PACKAGES.includes(p))
+    web: Array.isArray(packages2) && packages2.some(isWebPackage)
   };
 }
 function isDir(path2) {
@@ -7878,9 +7900,10 @@ function codesceneNotes(ctx) {
     `CodeScene skills are not bundled: copy ${CS_SKILLS.join(", ")} from ${CS_REPO}/tree/main/skills to ~/.agents/skills/`
   ];
 }
-var COMPONENT_IDS, COMPONENTS, isComponentId, readJson, WEB_PACKAGES, LIMIT, markerRe, CS_REPO, CS_SKILLS;
+var COMPONENT_IDS, COMPONENTS, isComponentId, readJson, BROWSER_PACKAGE, WEB_PACKAGES, isWebPackage, isWebPackageOp, LIMIT, markerRe, CS_REPO, CS_SKILLS;
 var init_components = __esm({
   "src/components.ts"() {
+    init_settings();
     COMPONENT_IDS = ["docker-guardian", "cleanup", "secret-sweep", "disk-growth", "holds", "codescene", "cratis", "web", "lanes"];
     COMPONENTS = [
       { id: "docker-guardian", label: "docker-guardian", explain: "restarts a hung Docker Desktop every 2 minutes (macOS launchd)", service: true },
@@ -7902,7 +7925,10 @@ var init_components = __esm({
         return void 0;
       }
     };
-    WEB_PACKAGES = ["npm:pi-web-access", "npm:pi-browser-use"];
+    BROWSER_PACKAGE = { source: "npm:pi-browser-use", extensions: [] };
+    WEB_PACKAGES = ["npm:pi-web-access", BROWSER_PACKAGE];
+    isWebPackage = (value) => WEB_PACKAGES.some((p) => packageSource(p) === packageSource(value));
+    isWebPackageOp = (op) => op.key === "packages" && (op.op === "array-add" && isWebPackage(op.value) || op.op === "array-replace" && isWebPackage(op.after));
     LIMIT = 200;
     markerRe = (id, which) => new RegExp(`^<!-- pi-setup:${id}:${which}\\b[^\\n]*-->[ \\t]*$`, "m");
     CS_REPO = "https://github.com/codescene-oss/codescene-mcp-server";
@@ -8012,20 +8038,35 @@ function registerJson(actions, path2, edit) {
 }
 function addPackage(data, value, fresh3, ops, allow) {
   const list = Array.isArray(data.packages) ? data.packages : void 0;
-  const has = list?.includes(value) ?? false;
+  const has = list?.some((p) => packageSource(p) === packageSource(value)) ?? false;
   if (has && !fresh3 || !has && !allow) return;
   if (!has) data.packages = [...list ?? [], value];
   ops.push({ op: "array-add", key: "packages", value, keyCreated: !list });
 }
+function filterBrowserPackage(data, ops) {
+  if (!Array.isArray(data.packages)) return;
+  const list = data.packages;
+  const at = list.findIndex((p) => packageSource(p) === BROWSER_PACKAGE.source);
+  if (at === -1) return;
+  const before = list[at];
+  const entry2 = typeof before === "string" ? {} : before;
+  if ("extensions" in entry2 || entry2.autoload === false) return;
+  const after = { ...entry2, ...BROWSER_PACKAGE };
+  list[at] = after;
+  ops.push({ op: "array-replace", key: "packages", before, after });
+}
 function settingsEdit(web, activate, drop, piDir) {
   return (data, fresh3) => {
-    const ops = pinPackages(data, piDir, fresh3);
-    if (fresh3 && web !== true && Array.isArray(data.packages)) {
-      if (web === false) data.packages = data.packages.filter((p) => !WEB_PACKAGES.includes(p));
+    if (web === false) {
+      if (fresh3 && Array.isArray(data.packages)) data.packages = data.packages.filter((p) => !isWebPackage(p));
+      for (const op of [...drop].reverse()) undo(data, op);
     }
-    if (web === false && drop.length && Array.isArray(data.packages)) data.packages = data.packages.filter((p) => !drop.includes(p));
+    const ops = pinPackages(data, piDir, fresh3);
     addPackage(data, PACKAGE, false, ops, true);
-    if (web === true) for (const p of WEB_PACKAGES) addPackage(data, p, fresh3, ops, fresh3 || activate);
+    if (web === true) {
+      if (!fresh3) filterBrowserPackage(data, ops);
+      for (const p of WEB_PACKAGES) addPackage(data, p, fresh3, ops, fresh3 || activate);
+    }
     return ops;
   };
 }
@@ -8372,7 +8413,7 @@ var init_doctor_checks = __esm({
     providerStatus = (s, model) => s.facts.providers[model.split("/")[0]]?.status;
     ready2 = (s, model) => providerStatus(s, model) === "ready";
     check = (id, status2, detail, fix, items) => ({ id, title: id, status: status2, detail, ...fix ? { fix } : {}, ...items?.length ? { items } : {} });
-    packages = (s) => Array.isArray(s.settings.packages) ? s.settings.packages.filter((p) => typeof p === "string") : [];
+    packages = (s) => Array.isArray(s.settings.packages) ? s.settings.packages.map(packageSource).filter(Boolean) : [];
   }
 });
 
@@ -9539,28 +9580,6 @@ function restore(from, to) {
     unlinkSync7(from);
   }
 }
-function undo(data, op) {
-  if (op.op === "set") {
-    if (!(op.key in data) || !deepEqual(data[op.key], op.after)) return false;
-    if (op.before.present) data[op.key] = op.before.value;
-    else delete data[op.key];
-    return true;
-  }
-  return undoArray(data, op);
-}
-function undoArray(data, op) {
-  const list = data[op.key];
-  if (!Array.isArray(list)) return true;
-  if (op.op === "array-replace") {
-    const at2 = list.findIndex((v) => deepEqual(v, op.after));
-    if (at2 >= 0) list.splice(at2, 1, op.before);
-    return true;
-  }
-  const at = list.findIndex((v) => deepEqual(v, op.value));
-  if (at >= 0) list.splice(at, 1);
-  if (op.keyCreated && list.length === 0) delete data[op.key];
-  return true;
-}
 function lstatExists2(path2) {
   try {
     lstatSync12(path2);
@@ -9705,6 +9724,7 @@ var init_uninstall = __esm({
     init_settings();
     init_services();
     init_types();
+    init_settings();
     sameLink = (path2, target) => {
       try {
         return lstatSync12(path2).isSymbolicLink() && readlinkSync5(path2) === target;
@@ -9870,8 +9890,8 @@ function leftWebPackages(ctx, manifest) {
   } catch {
     return [];
   }
-  const added = new Set((manifest.json[`${PI}settings.json`]?.ops ?? []).filter(WEB_PACKAGE_OP).map((o) => o.value));
-  return Array.isArray(packages2) ? WEB_PACKAGES.filter((p) => packages2.includes(p) && !added.has(p)) : [];
+  const added = (manifest.json[`${PI}settings.json`]?.ops ?? []).flatMap((o) => o.op === "array-add" && isWebPackageOp(o) ? [o.value] : []);
+  return Array.isArray(packages2) ? packages2.filter((p) => isWebPackage(p) && !added.some((v) => deepEqual(v, p))).map(packageSource) : [];
 }
 async function retire(ctx, piDir, manifest, off, dryRun) {
   if (!manifest || off.length === 0) return manifest;
@@ -9894,7 +9914,7 @@ async function retire(ctx, piDir, manifest, off, dryRun) {
     }
     if (id === "cratis") files2(Object.keys(m2.files).filter((rel) => rel.startsWith(PI) && isCratisFile(rel.slice(PI.length))));
     if (id === "web") {
-      lines2.push(...revertOps(ctx, m2, `${PI}settings.json`, WEB_PACKAGE_OP, dryRun));
+      lines2.push(...revertOps(ctx, m2, `${PI}settings.json`, isWebPackageOp, dryRun));
       for (const p of leftWebPackages(ctx, m2)) lines2.push(`left ${p} in settings.json (not added by pi-setup)`);
     }
     if (id === "codescene") {
@@ -9911,15 +9931,15 @@ async function retire(ctx, piDir, manifest, off, dryRun) {
   saveIfChanged(piDir, manifest, m2, ctx.now());
   return m2;
 }
-var PI, WEB_PACKAGE_OP;
+var PI;
 var init_retire = __esm({
   "src/retire.ts"() {
     init_components();
+    init_settings();
     init_manifest();
     init_uninstall();
     init_services();
     PI = ".pi/agent/";
-    WEB_PACKAGE_OP = (op) => op.op === "array-add" && op.key === "packages" && WEB_PACKAGES.includes(op.value);
   }
 });
 
@@ -12277,7 +12297,7 @@ function resolveAll(ctx, options, detection, saved2, answers, manifest, prompted
       which: ctx.which,
       notes,
       preapproveMcp: savedPreapproval(ctx) || options.preapproveMcp || answers.preapproveMcp === true,
-      drop: on.web === false ? (manifest?.json[".pi/agent/settings.json"]?.ops ?? []).flatMap((o) => o.op === "array-add" && o.key === "packages" && WEB_PACKAGES.includes(o.value) ? [o.value] : []) : [],
+      drop: on.web === false ? (manifest?.json[".pi/agent/settings.json"]?.ops ?? []).filter(isWebPackageOp) : [],
       activate: COMPONENTS.map((c2) => c2.id).filter((id) => on[id] && !wasOn(manifest, currentState(ctx), id))
     }),
     manifest,

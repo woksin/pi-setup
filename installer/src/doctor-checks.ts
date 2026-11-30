@@ -7,7 +7,7 @@ import { fileSha, fromHomeRel, symlinkTarget, readManifest, validateManifest } f
 import type { Manifest } from "./manifest.ts";
 import { chooseProfile, loadProfiles, overlayFor } from "./profiles.ts";
 import { buildPlan } from "./plan.ts";
-import { resolveSettings } from "./settings.ts";
+import { packageSource, resolveSettings } from "./settings.ts";
 import { homeRel } from "./manifest.ts";
 import { PROVIDER_LABELS } from "./types.ts";
 import type { Ctx, GithubState, ProviderState } from "./types.ts";
@@ -136,7 +136,7 @@ function npm(s: State): DoctorCheck[] {
   }
   return result;
 }
-const packages = (s: State): string[] => Array.isArray(s.settings.packages) ? s.settings.packages.filter((p): p is string => typeof p === "string") : [];
+const packages = (s: State): string[] => Array.isArray(s.settings.packages) ? s.settings.packages.map(packageSource).filter(Boolean) : [];
 function profile(s: State): DoctorCheck {
   if (!s.profile) return check("profile", "warn", "no ACTIVE profile", `${s.setup} --profile auto`);
   const meta = loadProfiles(s.ctx.repoDir).find(p => p.name === s.profile);

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 05fc2f41f06bbeaafb4adbb5f50d8386921aaa018d8624fcbdb925e2b67c0391
+// pi-setup-source-sha256: 9a8052a39d55482f664a04760cc9e3f01b35f7866033d5cadb30f3580bac5f5f
 
 // src/lanes/cli.ts
 import { fileURLToPath as fileURLToPath3 } from "node:url";

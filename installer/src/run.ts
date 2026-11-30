@@ -19,7 +19,7 @@ import { EXTRA_TOOLS, installCommand } from "./prereqs.ts";
 import { ensurePrereqs, linkNotes } from "./prereqs-run.ts";
 import { missingLogins } from "./profiles.ts";
 import { runUninstall } from "./uninstall.ts";
-import { available, codesceneNotes, COMPONENTS, currentState, WEB_PACKAGES, detectDefaults, hintFor, resolveComponents } from "./components.ts";
+import { available, codesceneNotes, COMPONENTS, currentState, detectDefaults, hintFor, isWebPackageOp, resolveComponents } from "./components.ts";
 import type { ComponentChoice } from "./components.ts";
 import { wasOn } from "./retire.ts";
 import { isService, planServices } from "./services.ts";
@@ -166,7 +166,7 @@ function resolveAll(
       repoDir: ctx.repoDir, home: ctx.home, settings, overlay: overlayFor(ctx.repoDir, choice.name, settings),
       components: on, which: ctx.which, notes,
       preapproveMcp: savedPreapproval(ctx) || options.preapproveMcp || answers.preapproveMcp === true,
-      drop: on.web === false ? (manifest?.json[".pi/agent/settings.json"]?.ops ?? []).flatMap((o) => (o.op === "array-add" && o.key === "packages" && WEB_PACKAGES.includes(o.value as string) ? [o.value as string] : [])) : [],
+      drop: on.web === false ? (manifest?.json[".pi/agent/settings.json"]?.ops ?? []).filter(isWebPackageOp) : [],
       activate: COMPONENTS.map((c) => c.id).filter((id) => on[id] && !wasOn(manifest, currentState(ctx), id)),
     }),
     manifest, ctx.home,

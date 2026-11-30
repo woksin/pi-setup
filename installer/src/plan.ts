@@ -1,10 +1,10 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { deepEqual, hasTokens, mergeUserJson, readSettings, render } from "./settings.ts";
+import { deepEqual, hasTokens, mergeUserJson, packageSource, readSettings, render, undo } from "./settings.ts";
 import { listFiles } from "./fsx.ts";
 import { hasRoutingMarkers, spliceRouting } from "./profiles.ts";
 import type { Overlay } from "./profiles.ts";
-import { dropExtensions, isCratisFile, stripSections, WEB_PACKAGES } from "./components.ts";
+import { BROWSER_PACKAGE, dropExtensions, isCratisFile, isWebPackage, stripSections, WEB_PACKAGES } from "./components.ts";
 import { preapprovalDefault } from "./lanes/config.ts";
 import { SetupError } from "./types.ts";
 import { packageBinLinks, pinPackages } from "./packages.ts";
@@ -25,8 +25,8 @@ export interface PlanInput {
   activate?: string[];
   /** Explicit trust opt-in for newly created lanes folders; saved true is preserved. */
   preapproveMcp?: boolean;
-  /** Packages pi-setup added earlier for a component that is being turned off; they are dropped from the content planned for settings.json, which is read before the component is retired. */
-  drop?: string[];
+  /** Web package ops retired before applying the plan; reflect their removal in planned settings.json content. */
+  drop?: JsonOp[];
   /** Looks a tool up on PATH (the cs-mcp command). */
   which?: (name: string) => string | undefined;
   /** Receives notes for the summary (for example missing AGENTS.md markers). */
@@ -149,24 +149,41 @@ function registerJson(
 }
 
 /** Add `value` to a list; a template-provided value is still recorded so it can be undone. */
-function addPackage(data: Record<string, unknown>, value: string, fresh: boolean, ops: JsonOp[], allow: boolean): void {
+function addPackage(data: Record<string, unknown>, value: string | typeof BROWSER_PACKAGE, fresh: boolean, ops: JsonOp[], allow: boolean): void {
   const list = Array.isArray(data.packages) ? (data.packages as unknown[]) : undefined;
-  const has = list?.includes(value) ?? false;
+  const has = list?.some((p) => packageSource(p) === packageSource(value)) ?? false;
   if ((has && !fresh) || (!has && !allow)) return;
   if (!has) data.packages = [...(list ?? []), value];
   ops.push({ op: "array-add", key: "packages", value, keyCreated: !list });
 }
 
-function settingsEdit(web: boolean | undefined, activate: boolean, drop: string[], piDir: string): (data: Record<string, unknown>, fresh: boolean) => JsonOp[] {
+function filterBrowserPackage(data: Record<string, unknown>, ops: JsonOp[]): void {
+  if (!Array.isArray(data.packages)) return;
+  const list = data.packages as unknown[];
+  const at = list.findIndex((p) => packageSource(p) === BROWSER_PACKAGE.source);
+  if (at === -1) return;
+  const before = list[at];
+  const entry = typeof before === "string" ? {} : before as Record<string, unknown>;
+  if ("extensions" in entry || entry.autoload === false) return; // keep explicit filters and manual-only packages
+  const after = { ...entry, ...BROWSER_PACKAGE };
+  list[at] = after;
+  ops.push({ op: "array-replace", key: "packages", before, after });
+}
+
+function settingsEdit(web: boolean | undefined, activate: boolean, drop: JsonOp[], piDir: string): (data: Record<string, unknown>, fresh: boolean) => JsonOp[] {
   return (data, fresh) => {
-    const ops: JsonOp[] = pinPackages(data, piDir, fresh);
-    if (fresh && web !== true && Array.isArray(data.packages)) {
-      if (web === false) data.packages = (data.packages as unknown[]).filter((p) => !WEB_PACKAGES.includes(p as string));
+    if (web === false) {
+      if (fresh && Array.isArray(data.packages)) data.packages = (data.packages as unknown[]).filter((p) => !isWebPackage(p));
+      // Retire applies these same inverses before writing the planned content.
+      for (const op of [...drop].reverse()) undo(data, op);
     }
-    if (web === false && drop.length && Array.isArray(data.packages)) data.packages = (data.packages as unknown[]).filter((p) => !drop.includes(p as string));
+    const ops: JsonOp[] = pinPackages(data, piDir, fresh);
     // the first package pi-setup adds to a fresh template is not template-provided, the rest are
     addPackage(data, PACKAGE, false, ops, true);
-    if (web === true) for (const p of WEB_PACKAGES) addPackage(data, p, fresh, ops, fresh || activate);
+    if (web === true) {
+      if (!fresh) filterBrowserPackage(data, ops);
+      for (const p of WEB_PACKAGES) addPackage(data, p, fresh, ops, fresh || activate);
+    }
     return ops;
   };
 }

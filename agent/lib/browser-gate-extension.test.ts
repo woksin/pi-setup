@@ -1,25 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { LoadBrowserUse } from "./deferred-browser-use.ts";
 import { GUIDELINE, registerBrowserGate } from "../extensions/browser-gate.ts";
 
 const BROWSER = ["browser_click", "browser_new_page"];
 
-function setup(options: { messages?: any[]; env?: string; registered?: string[] } = {}) {
+function setup(options: { messages?: any[]; env?: string; registered?: string[]; loadBrowserUse?: LoadBrowserUse; activateOnRegistration?: boolean } = {}) {
 	const calls = { set: 0 };
 	process.env.PI_BROWSER_GATE = options.env ?? "on";
 	const handlers: Record<string, Function> = {};
-	const registered = [{ name: "read" }, ...(options.registered ?? BROWSER).map((name) => ({ name }))];
+	const registered: { name: string; execute?: Function }[] = [{ name: "read" }, ...(options.registered ?? BROWSER).map((name) => ({ name }))];
 	let active = registered.map((tool) => tool.name);
 	let loader: any;
 	const pi: any = {
 		on: (name: string, fn: Function) => { handlers[name] = fn; },
-		registerTool: (tool: any) => { loader = tool; registered.push({ name: tool.name }); active.push(tool.name); },
+		registerTool: (tool: any) => {
+			registered.push(tool);
+			if (tool.name === "browser_enable") { loader = tool; active.push(tool.name); }
+			else if (options.activateOnRegistration !== false) active.push(tool.name);
+		},
 		getAllTools: () => registered,
 		getActiveTools: () => active,
 		setActiveTools: (names: string[]) => { calls.set++; active = names; },
 	};
 	let messages = options.messages ?? [];
-	registerBrowserGate(pi, () => messages);
+	registerBrowserGate(pi, () => messages, options.loadBrowserUse);
 	return { calls, register: (name: string) => { registered.push({ name }); active.push(name); }, pi, handlers, registered, getActive: () => active, loader: () => loader, setMessages: (m: any[]) => { messages = m; } };
 }
 
@@ -142,4 +147,69 @@ test("a browser tool reactivated externally before browser_enable is pruned agai
 	s.pi.setActiveTools([...s.getActive(), "browser_click"]);
 	await s.handlers.before_agent_start({}, {});
 	assert.deepEqual(s.getActive(), ["read", "browser_enable"]);
+});
+
+function managedBrowser(options: Parameters<typeof setup>[0] = {}, startError?: Error) {
+	let starts = 0;
+	let stops = 0;
+	let toolCalls = 0;
+	const s = setup({ ...options, registered: [], loadBrowserUse: async () => (pi) => {
+		pi.on("session_start", async () => {
+			starts++;
+			await Promise.resolve();
+			if (startError) throw startError;
+			pi.registerTool({
+				name: "browser_click", label: "Browser click", description: "Click", parameters: { type: "object", properties: {} } as any,
+				async execute() { toolCalls++; return { content: [], details: undefined }; },
+			});
+		});
+		pi.on("session_shutdown", () => { stops++; });
+	} });
+	return { ...s, counts: () => ({ starts, stops, toolCalls }) };
+}
+
+test("gated: startup stays cold; concurrent enablement starts once and activates browser tools", async () => {
+	const s = managedBrowser({ activateOnRegistration: false });
+	await s.handlers.session_start({}, {});
+	await s.handlers.before_agent_start({}, {});
+	assert.deepEqual(s.counts(), { starts: 0, stops: 0, toolCalls: 0 });
+	assert.deepEqual(s.getActive(), ["read", "browser_enable"]);
+	assert.ok(!s.registered.some(({ name }) => name === "browser_click"));
+	for (const result of await Promise.all([s.loader().execute(), s.loader().execute()])) {
+		assert.equal(result.isError, undefined);
+		assert.deepEqual(result.details.enabled, ["browser_click"]);
+	}
+	assert.ok(s.getActive().includes("browser_click"));
+	await s.registered.find(({ name }) => name === "browser_click")!.execute!();
+	await s.handlers.session_shutdown({}, {});
+	assert.deepEqual(s.counts(), { starts: 1, stops: 1, toolCalls: 1 });
+});
+
+test("gated: a transcript without browser use stays cold, including on shutdown", async () => {
+	const s = managedBrowser({ messages: [{ role: "user" }] });
+	await s.handlers.session_start({}, {});
+	await s.handlers.session_shutdown({}, {});
+	assert.deepEqual(s.counts(), { starts: 0, stops: 0, toolCalls: 0 });
+});
+
+for (const [mode, options] of [
+	["eager", { env: "off" }],
+	["resumed", { messages: [{ role: "toolResult", toolName: "browser_enable" }] }],
+] as const) test(`${mode}: browser tools are active after session start`, async () => {
+	const s = managedBrowser({ ...options, messages: "messages" in options ? [...options.messages] : [] });
+	await s.handlers.session_start({}, {});
+	assert.equal(s.counts().starts, 1);
+	assert.ok(s.getActive().includes("browser_click"));
+	assert.equal(s.getActive().includes("browser_enable"), mode !== "eager");
+});
+
+test("browser_enable reports deferred startup failure and still cleans up", async () => {
+	const s = managedBrowser({}, new Error("startup failed"));
+	await s.handlers.session_start({}, {});
+	const result = await s.loader().execute();
+	assert.equal(result.isError, true);
+	assert.deepEqual(result.details, { error: "startup failed" });
+	assert.deepEqual(s.getActive(), ["read", "browser_enable"]);
+	await s.handlers.session_shutdown({}, {});
+	assert.equal(s.counts().stops, 1);
 });
