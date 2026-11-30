@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { install, piPath, REPO, sandbox, snapshot } from "./helpers/home.ts";
+import { packageSource } from "../src/settings.ts";
 import type { Sandbox } from "./helpers/home.ts";
 
 const boxes: Sandbox[] = [];
@@ -25,9 +26,10 @@ function ready(cleanCheckout = false) {
   const bin = join(box.home, ".local/bin"); mkdirSync(bin, { recursive: true });
   for (const [pkg, cmd] of [["pi-context-budget", "pi-session"], ["pi-orch", "orch"], ["pi-orch", "orch-poll"]]) { const target = piPath(box, "npm/node_modules/@woksin", pkg, "bin"); mkdirSync(target, { recursive: true }); const p = join(bin, cmd); writeFileSync(p, "#!/bin/sh\nexit 0\n"); chmodSync(p, 0o755); }
   const settings = JSON.parse(readFileSync(piPath(box, "settings.json"), "utf8"));
+  const packages: string[] = settings.packages.map(packageSource);
   const deps = Object.keys(JSON.parse(readFileSync(piPath(box, "npm/package.json"), "utf8")).dependencies);
-  for (const pkg of settings.packages.filter((p: string) => p.startsWith("npm:"))) { const full = pkg.slice(4); const at = full.indexOf("@", 1); deps.push(at < 0 ? full : full.slice(0, at)); }
-  for (const dep of deps) { const d = piPath(box, "npm/node_modules", dep); mkdirSync(d, { recursive: true }); const source = settings.packages.find((p: string) => p.startsWith(`npm:${dep}@`)); writeFileSync(join(d, "package.json"), JSON.stringify({ version: source?.slice(source.lastIndexOf("@") + 1) ?? "1.0.0" })); }
+  for (const pkg of packages.filter((p) => p.startsWith("npm:"))) { const full = pkg.slice(4); const at = full.indexOf("@", 1); deps.push(at < 0 ? full : full.slice(0, at)); }
+  for (const dep of deps) { const d = piPath(box, "npm/node_modules", dep); mkdirSync(d, { recursive: true }); const source = packages.find((p) => p.startsWith(`npm:${dep}@`)); writeFileSync(join(d, "package.json"), JSON.stringify({ version: source?.slice(source.lastIndexOf("@") + 1) ?? "1.0.0" })); }
   const pins = new Set<string>([`${settings.defaultProvider}/${settings.defaultModel}`]);
   for (const file of readdirSync(piPath(box, "agents"))) { const pin = /^model:\s*(\S+)/m.exec(readFileSync(piPath(box, "agents", file), "utf8"))?.[1]; if (pin) pins.add(pin); }
   const fallback = JSON.parse(readFileSync(piPath(box, "provider-fallback.json"), "utf8"));

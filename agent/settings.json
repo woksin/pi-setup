@@ -31,7 +31,7 @@
     "npm:pi-mcp-adapter",
     "npm:@woksin/pi-jobs",
     "npm:@woksin/pi-recover",
-    "npm:pi-browser-use",
+    { "source": "npm:pi-browser-use", "extensions": [] },
     "npm:donsetch",
     "npm:@woksin/pi-context-budget",
     "npm:@woksin/pi-orch",

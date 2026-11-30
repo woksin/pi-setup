@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { Ctx, Detection } from "./types.ts";
+import { packageSource } from "./settings.ts";
+import type { Ctx, Detection, JsonOp } from "./types.ts";
 
 export const COMPONENT_IDS = ["docker-guardian", "cleanup", "secret-sweep", "disk-growth", "holds", "codescene", "cratis", "web", "lanes"] as const;
 export type ComponentId = (typeof COMPONENT_IDS)[number];
@@ -86,7 +87,12 @@ const readJson = (path: string): Record<string, unknown> | undefined => {
   }
 };
 
-export const WEB_PACKAGES = ["npm:pi-web-access", "npm:pi-browser-use"];
+export const BROWSER_PACKAGE = { source: "npm:pi-browser-use", extensions: [] };
+export const WEB_PACKAGES = ["npm:pi-web-access", BROWSER_PACKAGE];
+export const isWebPackage = (value: unknown): boolean => WEB_PACKAGES.some(p => packageSource(p) === packageSource(value));
+export const isWebPackageOp = (op: JsonOp): boolean => op.key === "packages" && (
+  (op.op === "array-add" && isWebPackage(op.value)) || (op.op === "array-replace" && isWebPackage(op.after))
+);
 
 /** What an install from before choices were recorded already has (non-services). */
 export function currentState(ctx: Pick<Ctx, "home">): Record<string, boolean> {
@@ -97,7 +103,7 @@ export function currentState(ctx: Pick<Ctx, "home">): Record<string, boolean> {
   return {
     cratis: existsSync(join(piDir, "extensions", "cratis-cli-guard.ts")),
     codescene: typeof servers === "object" && servers !== null && "codescene" in servers,
-    web: Array.isArray(packages) && packages.some((p) => WEB_PACKAGES.includes(p as string)),
+    web: Array.isArray(packages) && packages.some(isWebPackage),
   };
 }
 

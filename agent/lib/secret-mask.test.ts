@@ -227,6 +227,22 @@ test("grep views redact values without changing locations, colour around the val
 		[highlightedKey, value],
 		[location + highlightedKey, value],
 		["results:\r\nHEAD:" + location + highlightedKey + "\x1b[31m", value.slice(0, 8) + reset + value.slice(8), reset + "\nend"],
+		["--password=", value],
+		["mysql --password=", value, " -u root"],
+		["--api-token=", value],
+		["-password: ", value],
+		["-PASSWORD=", value],
+		["diff output\n-password: ", value],
+		["diff output\n  -password: ", value],
+		["a.diff:3:-password: ", value],
+		["\x1b[35msrc/app.ts\x1b[m\x1b[36m:\x1b[m\x1b[32m12\x1b[m\x1b[36m:\x1b[m--password=", value],
+		["my-password-field: getValue()"],
+		["x.password = options.password;"],
+		["$password = getValue()"],
+		["input-password: 12px"],
+		["style.css:12:--input-password: 12px"],
+		[`0x-password=${value}`],
+		[`0x--password=${value}`],
 		["a.ts:12:  password: z.string().min(8),"],
 		["a.cs:12:    public string Password { get; set; }"],
 		["HEAD:README.md:3:no secrets here"],
@@ -241,6 +257,16 @@ test("grep views redact values without changing locations, colour around the val
 			assert.equal(result.count, secret ? 1 : 0, JSON.stringify(before));
 		}
 		if (secret) assert.equal(scan(source, [`^${value}$`]).text, source, JSON.stringify(before));
+	}
+});
+
+test("a credential immediately before an existing marker stays masked", () => {
+	const value = ["qB7vR3mL", "8kW2jN5z"].join("");
+	const marker = "[REDACTED:connection-string]";
+	for (const [before, after] of [["password: ", ""], ['password: "', '"'], ["a.diff:3:-password: ", ""]]) {
+		const source = before + value + marker + after;
+		assert.equal(scan(source).text, before + marker + marker + after);
+		assert.equal(scan(source, [], { mode: "outbound" }).text, before + marker + after);
 	}
 });
 

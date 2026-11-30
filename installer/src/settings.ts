@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { SetupError } from "./types.ts";
-import type { Settings } from "./types.ts";
+import type { JsonOp, Settings } from "./types.ts";
 
 export type UserSource = "flag" | "saved" | "detected" | "prompt" | "placeholder";
 export type RootSource = "flag" | "saved" | "scan" | "default" | "prompt";
@@ -119,4 +119,33 @@ function canonical(value: unknown): unknown {
     return Object.fromEntries(Object.entries(value).sort(([x], [y]) => (x < y ? -1 : 1)).map(([k, v]) => [k, canonical(v)]));
   }
   return value;
+}
+
+export function packageSource(value: unknown): string {
+  if (typeof value === "string") return value;
+  return typeof value === "object" && value !== null && "source" in value && typeof value.source === "string" ? value.source : "";
+}
+
+export function undo(data: Record<string, unknown>, op: JsonOp): boolean {
+  if (op.op === "set") {
+    if (!(op.key in data) || !deepEqual(data[op.key], op.after)) return false;
+    if (op.before.present) data[op.key] = op.before.value;
+    else delete data[op.key];
+    return true;
+  }
+  return undoArray(data, op);
+}
+
+function undoArray(data: Record<string, unknown>, op: Exclude<JsonOp, { op: "set" }>): boolean {
+  const list = data[op.key];
+  if (!Array.isArray(list)) return true;
+  if (op.op === "array-replace") {
+    const at = list.findIndex((v) => deepEqual(v, op.after));
+    if (at >= 0) list.splice(at, 1, op.before);
+    return true;
+  }
+  const at = list.findIndex((v) => deepEqual(v, op.value));
+  if (at >= 0) list.splice(at, 1);
+  if (op.keyCreated && list.length === 0) delete data[op.key];
+  return true;
 }

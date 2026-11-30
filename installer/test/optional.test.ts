@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { main } from "../src/run.ts";
+import { packageSource } from "../src/settings.ts";
 import { readManifest } from "../src/manifest.ts";
 import type { Ctx } from "../src/types.ts";
 import { assertTempHome, REPO } from "./helpers/home.ts";
@@ -35,6 +36,8 @@ function box(platform = "darwin", tools = ["python3", "npm", "cs-mcp", "systemct
 const ARGS = ["--yes", "--skip-npm", "--user", "einari", "--repos-root", "/tmp/none"];
 const run = (b: Box, ...extra: string[]) => main([...ARGS, ...extra], b.ctx);
 const read = (b: Box, rel: string) => readFileSync(join(b.pi, rel), "utf8");
+const packageEntries = (b: Box): unknown[] => JSON.parse(read(b, "settings.json")).packages;
+const installedPackage = (b: Box, source: string) => packageEntries(b).some(p => packageSource(p) === source);
 const unit = (b: Box, name: string) => join(b.home, "Library/LaunchAgents", name);
 
 describe("non-service components", () => {
@@ -50,7 +53,7 @@ describe("non-service components", () => {
     assert.match(read(b, "agents/general-purpose.md"), /^extensions:.*pi-mcp-adapter\b(?!.*pi-browser-use).*$/m);
     assert.ok(!read(b, "agents/general-purpose.md").includes("pi-browser-use"));
     assert.ok(!read(b, "mcp-adapter.json").includes("codescene"));
-    assert.ok(!read(b, "settings.json").includes("pi-web-access"));
+    assert.ok(!installedPackage(b, "npm:pi-web-access"));
     assert.ok(read(b, "settings.json").includes("pi-questions"));
     const m = readManifest(b.pi);
     assert.equal(m?.components?.cratis.on, false);
@@ -59,7 +62,8 @@ describe("non-service components", () => {
   test("web on (default): browser is available to the main session but not subagents", async () => {
     const b = box();
     assert.equal(await run(b), 0, b.err.join("\n"));
-    assert.ok(JSON.parse(read(b, "settings.json")).packages.includes("npm:pi-browser-use"));
+    const packages = packageEntries(b);
+    assert.deepEqual(packages.filter((p) => packageSource(p) === "npm:pi-browser-use"), [{ source: "npm:pi-browser-use", extensions: [] }]);
     for (const n of ["general-purpose", "careful-implementer", "implementer", "opus-implementer"]) {
       assert.match(read(b, `agents/${n}.md`), /^extensions:.*\bpi-mcp-adapter\b/m, n);
     }
@@ -74,30 +78,45 @@ describe("non-service components", () => {
     assert.ok(existsSync(join(b.pi, "extensions/cratis-cli-guard.ts")));
     assert.ok(read(b, "AGENTS.md").includes("## Two kinds of Cratis work"));
     assert.equal(JSON.parse(read(b, "mcp-adapter.json")).mcpServers.codescene.command, "/stub/cs-mcp");
-    assert.ok(read(b, "settings.json").includes("npm:pi-web-access"));
+    assert.ok(installedPackage(b, "npm:pi-web-access"));
     assert.ok(b.out.some((l) => l.startsWith("CodeScene: set CS_ACCESS_TOKEN")));
     assert.ok(!existsSync(join(b.pi, "auth.json")));
   });
+
+  for (const browser of ["npm:pi-browser-use", { source: "npm:pi-browser-use", scope: "user", skills: ["browser/SKILL.md"] }]) {
+    test(`web upgrade filters an existing ${typeof browser} entry and restores it when turned off`, async () => {
+      const b = box();
+      mkdirSync(b.pi, { recursive: true });
+      const browserPackages = () => packageEntries(b).filter((p) => packageSource(p) === "npm:pi-browser-use");
+      writeFileSync(join(b.pi, "settings.json"), JSON.stringify({ packages: [browser] }));
+      for (const args of [["--with", "web"], []]) {
+        assert.equal(await run(b, ...args), 0, b.err.join("\n"));
+        assert.deepEqual(browserPackages(), [{ ...(typeof browser === "object" ? browser : { source: browser }), extensions: [] }]);
+      }
+      assert.equal(await run(b, "--without", "web"), 0, b.err.join("\n"));
+      assert.deepEqual(browserPackages(), [browser]);
+    });
+  }
 
   test("a package you removed yourself is not added back on a rerun", async () => {
     const b = box();
     assert.equal(await run(b, "--with", "web"), 0, b.err.join("\n"));
     writeFileSync(join(b.pi, "settings.json"), '{"packages":["./local-packages/pi-questions"]}\n');
     assert.equal(await run(b), 0, b.err.join("\n"));
-    assert.ok(!read(b, "settings.json").includes("pi-web-access"));
+    assert.ok(!installedPackage(b, "npm:pi-web-access"));
   });
 
   test("web off stays off even when pi-questions is missing and the register content would be stale", async () => {
     const b = box();
     assert.equal(await run(b, "--with", "web"), 0, b.err.join("\n"));
     const settings = JSON.parse(read(b, "settings.json"));
-    settings.packages = settings.packages.filter((p: string) => !p.includes("pi-questions"));
+    settings.packages = settings.packages.filter((p: unknown) => !packageSource(p).includes("pi-questions"));
     writeFileSync(join(b.pi, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
     for (const args of [["--without", "web"], [], []]) {
       assert.equal(await run(b, ...args), 0, b.err.join("\n"));
-      const text = read(b, "settings.json");
-      assert.ok(!text.includes("pi-web-access") && !text.includes("pi-browser-use"), text);
-      assert.ok(text.includes("pi-questions"));
+      assert.ok(!installedPackage(b, "npm:pi-web-access"));
+      assert.ok(!installedPackage(b, "npm:pi-browser-use"));
+      assert.ok(installedPackage(b, "./local-packages/pi-questions"));
     }
   });
 
@@ -110,7 +129,7 @@ describe("non-service components", () => {
     assert.ok(read(b, "agents/cratis-cli.md").endsWith("mine\n"), "edited file must stay");
     assert.ok(b.err.concat(b.out).some((l) => l.includes("cratis-cli.md")));
     assert.ok(!read(b, "mcp-adapter.json").includes("codescene"));
-    assert.ok(!read(b, "settings.json").includes("pi-web-access"));
+    assert.ok(!installedPackage(b, "npm:pi-web-access"));
     assert.ok(read(b, "settings.json").includes("pi-questions"));
     assert.equal(await run(b), 0, b.err.join("\n"));
     assert.ok(!existsSync(join(b.pi, "extensions/cratis-cli-guard.ts")), "the saved choice sticks");

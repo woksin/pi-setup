@@ -9,10 +9,12 @@ import {
   backupsDir, fileSha, fromHomeRel, manifestPath, pinnedBackups, readManifest, saveIfChanged, sha256, validateManifest, symlinkTarget,
 } from "./manifest.ts";
 import type { JsonEntry, Manifest } from "./manifest.ts";
-import { deepEqual } from "./settings.ts";
+import { deepEqual, undo } from "./settings.ts";
 import { reloadSystemd, unloadLine, unloadService } from "./services.ts";
 import type { Ctx, JsonOp, Prompter } from "./types.ts";
 import { SetupError } from "./types.ts";
+
+export { undo } from "./settings.ts";
 
 export interface Step {
   line: string;
@@ -184,30 +186,6 @@ class Plan {
       for (const op of left) this.ctx.err(`left (changed by you): ${op.key} in ${path}`);
     }
   }
-}
-
-export function undo(data: Record<string, unknown>, op: JsonOp): boolean {
-  if (op.op === "set") {
-    if (!(op.key in data) || !deepEqual(data[op.key], op.after)) return false;
-    if (op.before.present) data[op.key] = op.before.value;
-    else delete data[op.key];
-    return true;
-  }
-  return undoArray(data, op);
-}
-
-function undoArray(data: Record<string, unknown>, op: Exclude<JsonOp, { op: "set" }>): boolean {
-  const list = data[op.key];
-  if (!Array.isArray(list)) return true;
-  if (op.op === "array-replace") {
-    const at = list.findIndex((v) => deepEqual(v, op.after));
-    if (at >= 0) list.splice(at, 1, op.before);
-    return true;
-  }
-  const at = list.findIndex((v) => deepEqual(v, op.value));
-  if (at >= 0) list.splice(at, 1);
-  if (op.keyCreated && list.length === 0) delete data[op.key];
-  return true;
 }
 
 function lstatExists(path: string): boolean {

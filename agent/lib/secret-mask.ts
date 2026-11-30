@@ -369,10 +369,12 @@ function sourceFieldValue(text: string, index: number, field: string, value: str
 	return declaration.test(text);
 }
 
-const CONNECTION_FIELDS = /(?<![\w$.-])(["']?)([A-Za-z_$][\w$.-]{0,255})\1[ \t]*([=:])[ \t]*(?:(["'])((?:\\.|(?!\4)[^\\\r\n])*)\4|([^\s"';,&]{8,}))/gd;
+// Also start after a leading `--` flag or a `-` at a diff/content boundary.
+const CONNECTION_FIELDS = /(?:(?<![\w$.-])|(?<=(?<![\w$.-])--)|(?<=(?:^|\s)-))(["']?)([A-Za-z_$][\w$.-]{0,255})\1[ \t]*([=:])[ \t]*(?:(["'])((?:\\.|(?!\4)[^\\\r\n])*)\4|([^\s"';,&]{8,}))/gd;
+const REDACTION_MARKER = /\[REDACTED:[A-Za-z0-9-]{1,64}\]/g;
 
-function connections(text: string, out: Candidate[]): void {
-	for (const match of text.matchAll(new RegExp(CONNECTION_FIELDS))) judgeField(text, match, out);
+function connections(text: string, out: Candidate[], outbound: boolean): void {
+	for (const match of text.matchAll(new RegExp(CONNECTION_FIELDS))) judgeField(text, match, out, outbound);
 }
 
 function declarationAt(text: string, index: number): boolean {
@@ -381,19 +383,25 @@ function declarationAt(text: string, index: number): boolean {
 	return declaration.test(text);
 }
 
-function judgeField(text: string, match: RegExpMatchArray, out: Candidate[]): void {
+function judgeField(text: string, match: RegExpMatchArray, out: Candidate[], outbound: boolean): void {
 	const [, keyQuote, field, separator, valueQuote] = match;
 	if (!isSecretKey(field)) return;
 	const group = valueQuote ? 5 : 6;
-	const value = match[group];
-	const [start, end] = match.indices![group]!;
+	const captured = match[group];
+	// A marker is not part of the preceding credential. Preserve it inbound but redact it outbound.
+	const marker = captured.search(REDACTION_MARKER);
+	const prefix = marker > 0 ? captured.slice(0, marker) : "";
+	const value = outbound ? captured : prefix || captured;
+	const start = match.indices![group]![0], end = start + value.length;
 	const index = match.index!;
 	// The bare-value capture excludes delimiters; retain that code-expression signal.
 	const terminated = text[end] === "," || (text[end] === ";" && !adoPassword(text, index, field, separator));
 	// A JS declaration's regex literal may contain quotes that truncate the capture.
 	const regexLiteral = !valueQuote && value.startsWith("/")
 		&& declarationAt(text, index);
-	if (value.length < 8 || regexLiteral || !secretValue(value, !!valueQuote, terminated)) return;
+	if (value.length < 8 || regexLiteral) return;
+	const secretPrefix = outbound && prefix.length >= 8 && secretValue(prefix, !!valueQuote, false);
+	if (!secretPrefix && !secretValue(value, !!valueQuote, terminated)) return;
 	// Do not infer prose or code from a bare prefix cut off by a quote or '&'.
 	const bareColon = separator === ":" && !keyQuote && !valueQuote && /^[\s,;]?$/.test(text[end] ?? "");
 	// Only a bare, unquoted, fully captured value can be a grep source line.
@@ -500,7 +508,7 @@ function outboundMarkers(text: string, mode: ScanOptions["mode"]): Candidate[] {
 	}));
 }
 
-function collect(text: string, out: Candidate[]): void {
+function collect(text: string, out: Candidate[], outbound: boolean): void {
 	privateKeys(text, out);
 	for (const [kind, pattern] of TOKEN_PATTERNS) {
 		for (const match of text.matchAll(pattern)) {
@@ -515,7 +523,7 @@ function collect(text: string, out: Candidate[]): void {
 	envJson(text, out);
 	kubeCandidates(text, out);
 	values(text, /(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/:@]+:)([^\s@/"]{3,})@/gi, "url-credentials", out);
-	connections(text, out);
+	connections(text, out, outbound);
 	envAssignments(text, out);
 }
 
@@ -595,16 +603,16 @@ function mapViewCandidates(view: ContentView, found: readonly Candidate[], out: 
 	}
 }
 
-function collectSearchViews(text: string, out: Candidate[]): void {
+function collectSearchViews(text: string, out: Candidate[], outbound: boolean): void {
 	const colour = grepColourView(text);
 	const visible = colour?.text ?? text;
 	const candidates: Candidate[] = colour ? [] : out;
-	collect(visible, candidates);
+	collect(visible, candidates, outbound);
 	// Search records can hide fields behind a prefix. Scan the record contents and map through
 	// both views before applying spans to the original, formatted text.
 	for (const view of grepContentViews(visible)) {
 		const found: Candidate[] = [];
-		collect(view.text, found);
+		collect(view.text, found, outbound);
 		mapViewCandidates(view, found, candidates);
 	}
 	if (colour) mapViewCandidates(colour, candidates, out);
@@ -625,8 +633,8 @@ export function scan(text: string, allowlist: readonly string[] = [], options: S
 	};
 	const out = outboundMarkers(text, options.mode);
 	const protectedSpans = options.mode === "outbound" ? []
-		: [...text.matchAll(/\[REDACTED:[A-Za-z0-9-]{1,64}\]/g)].map(m => ({ start: m.index, end: m.index + m[0].length }));
-	collectSearchViews(text, out);
+		: [...text.matchAll(REDACTION_MARKER)].map(m => ({ start: m.index, end: m.index + m[0].length }));
+	collectSearchViews(text, out, options.mode === "outbound");
 	const allowed: RegExp[] = [];
 	for (const pattern of options.mode === "outbound" ? [] : allowlist) { try { allowed.push(new RegExp(pattern)); } catch { /* invalid exemptions do not allow anything */ } }
 	// Prefer the whole containing value, then the more specific earlier recognizer on ties.

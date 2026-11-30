@@ -17,21 +17,21 @@ export function splitBrowserTools(tools: { name: string }[], prefixes: string[] 
 	return tools.map((tool) => tool.name).filter((name) => name !== LOADER_NAME && prefixes.some((prefix) => name.startsWith(prefix)));
 }
 
-export interface DesiredActiveInput { active: string[]; browserNames: string[]; seen: string[]; enabled: boolean; mode: GateMode }
+export interface DesiredActiveInput { active: string[]; browserNames: string[]; seen: string[]; enabled: boolean; mode: GateMode; deferred?: boolean }
 export interface DesiredActive { active: string[]; seen: string[] }
 
 /**
  * The active tool set the gate wants, derived from the current one so other extensions' choices survive.
  * While not enabled every registered browser tool is hidden; once enabled only tools not seen before are activated. Tools seen
  * earlier keep whatever state they have, so a tool another extension deactivated stays off. Eager mode carries no
- * loader; gated sessions with browser tools show it.
+ * loader; gated sessions with registered or deferred browser tools show it.
  */
-export function desiredActive({ active, browserNames, seen, enabled, mode }: DesiredActiveInput): DesiredActive {
+export function desiredActive({ active, browserNames, seen, enabled, mode, deferred }: DesiredActiveInput): DesiredActive {
 	if (mode === "eager") return { active: active.filter((name) => name !== LOADER_NAME), seen };
 	const fresh = browserNames.filter((name) => !seen.includes(name));
 	let next = active.filter((name) => name !== LOADER_NAME && !(!enabled && browserNames.includes(name)));
 	if (enabled) next = [...new Set([...next, ...fresh])];
-	if (browserNames.length > 0) next.push(LOADER_NAME);
+	if (deferred || browserNames.length > 0) next.push(LOADER_NAME);
 	return { active: next, seen: [...seen, ...fresh] };
 }
 

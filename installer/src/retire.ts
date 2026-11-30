@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isCratisFile, WEB_PACKAGES } from "./components.ts";
+import { isCratisFile, isWebPackage, isWebPackageOp } from "./components.ts";
+import { deepEqual, packageSource } from "./settings.ts";
 import { saveIfChanged } from "./manifest.ts";
 import type { Manifest } from "./manifest.ts";
 import { retireFiles, retireSymlinks, revertOps } from "./uninstall.ts";
@@ -9,8 +10,6 @@ import { reloadSystemd, unloadLine, unloadService } from "./services.ts";
 import type { Ctx } from "./types.ts";
 
 const PI = ".pi/agent/";
-const WEB_PACKAGE_OP = (op: { op: string; key: string; value?: unknown }): boolean =>
-  op.op === "array-add" && op.key === "packages" && WEB_PACKAGES.includes(op.value as string);
 
 /** Which components were on before this run. Non-services fall back to what an older install already has. */
 export function wasOn(manifest: Manifest | undefined, current: Record<string, boolean>, id: string): boolean {
@@ -28,8 +27,8 @@ function leftWebPackages(ctx: Ctx, manifest: Manifest): string[] {
   } catch {
     return [];
   }
-  const added = new Set((manifest.json[`${PI}settings.json`]?.ops ?? []).filter(WEB_PACKAGE_OP).map((o) => (o as { value: string }).value));
-  return Array.isArray(packages) ? WEB_PACKAGES.filter((p) => (packages as unknown[]).includes(p) && !added.has(p)) : [];
+  const added = (manifest.json[`${PI}settings.json`]?.ops ?? []).flatMap((o) => o.op === "array-add" && isWebPackageOp(o) ? [o.value] : []);
+  return Array.isArray(packages) ? packages.filter((p) => isWebPackage(p) && !added.some((v) => deepEqual(v, p))).map(packageSource) : [];
 }
 
 /**
@@ -60,7 +59,7 @@ export async function retire(
     }
     if (id === "cratis") files(Object.keys(m.files).filter((rel) => rel.startsWith(PI) && isCratisFile(rel.slice(PI.length))));
     if (id === "web") {
-      lines.push(...revertOps(ctx, m, `${PI}settings.json`, WEB_PACKAGE_OP, dryRun));
+      lines.push(...revertOps(ctx, m, `${PI}settings.json`, isWebPackageOp, dryRun));
       for (const p of leftWebPackages(ctx, m)) lines.push(`left ${p} in settings.json (not added by pi-setup)`);
     }
     if (id === "codescene") {
