@@ -40,6 +40,7 @@ import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, wat
 import { basename, dirname, join } from "node:path";
 import { ORIGINAL_ENTRY, publishFallbackState, restoreManualPin, restoreOriginal, type OriginalEntryData } from "../lib/provider-fallback-state.ts";
 import { codeFingerprint, fallbackStatusLines } from "../lib/provider-fallback-status.ts";
+import { continuationBrief, unfinishedWork } from "../lib/fallback-continuation.ts";
 import {
 	blockingMark, clearForSelection, clearOnSuccess, clearProvider, limitScope, markKeyFor, merge, readMarks, updateMarks,
 	type Classify, type MarkEntry,
@@ -58,6 +59,8 @@ interface FallbackConfig {
 	restoreWhenExpired?: boolean;
 	/** Re-prompt idle main sessions whose last turn failed on a rate limit once it clears (default true). */
 	resumeAfterLimit?: boolean;
+	/** Idle grace before nudging a stalled fallback (default 90 seconds). */
+	idleNudgeGraceSeconds?: number;
 	/** provider id -> regex sources (case-insensitive) that identify a usage/rate-limit error. */
 	limitPatterns?: Record<string, string[]>;
 	/** Bidirectional equivalences, each as ["provider/model", "provider/model"]. */
@@ -147,6 +150,8 @@ export function pinnedProvider(config: FallbackConfig, lineage: string[]): strin
 type StalledLimit = { provider: string; ref: string; since: number; ctx: ExtensionContext };
 
 const CUSTOM_TYPE = "provider-fallback";
+const BRIEF_TYPE = "provider-fallback-brief";
+const NUDGE_TYPE = "provider-fallback-nudge";
 const MIN_LIMIT_MS = 60_000;
 const HEADER_MAX_AGE_MS = 60_000;
 
@@ -394,6 +399,10 @@ function refOf(model: { provider: string; id: string } | undefined): string | un
 	return model ? `${model.provider}/${model.id}` : undefined;
 }
 
+function hasPendingMessages(ctx: ExtensionContext): boolean {
+	return typeof ctx.hasPendingMessages === "function" ? ctx.hasPendingMessages() : false;
+}
+
 type DirectoryWatch = (directory: string, listener: WatchListener<string>) => Pick<FSWatcher, "on" | "unref" | "close">;
 
 /** Directory watches survive atomic state-file replacement; the slow timer also notices expiry/missed events. */
@@ -462,7 +471,7 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 	let originalUntil: number | undefined;
 	let uiCtx: ExtensionContext | undefined;
 	const commandRegistered = typeof pi.registerCommand === "function";
-	const watchedFiles = () => ["extensions/provider-fallback.ts", "lib/provider-limit-marks.ts", "lib/provider-fallback-status.ts", "lib/provider-fallback-state.ts"].map((file) => join(getAgentDir(), file));
+	const watchedFiles = () => ["extensions/provider-fallback.ts", "lib/provider-limit-marks.ts", "lib/provider-fallback-status.ts", "lib/provider-fallback-state.ts", "lib/fallback-continuation.ts"].map((file) => join(getAgentDir(), file));
 	const loadedPrint = codeFingerprint(watchedFiles());
 	let originalReason: string | undefined;
 	/** The model fallback switched TO; a persisted original is only restorable while the session is still on it. */
@@ -535,6 +544,64 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 			// stale context or no widget support
 		}
 	}
+
+	// One episode across consecutive switches in the same prompt, including a retry of the nudge itself.
+	let continuation: {
+		model: string;
+		brief?: { role: "custom"; customType: typeof BRIEF_TYPE; content: string; display: false; timestamp: number };
+		nudged: boolean;
+	} | undefined;
+	let nudgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+	function clearContinuation(): void {
+		continuation = undefined;
+		clearTimeout(nudgeTimer);
+		nudgeTimer = undefined;
+	}
+
+	function armContinuation(model: string): void {
+		const previous = continuation;
+		clearContinuation();
+		continuation = { model, brief: previous?.brief, nudged: previous?.nudged ?? false };
+	}
+
+	function scheduleNudge(ctx: ExtensionContext): void {
+		const episode = continuation;
+		if (nudgeTimer) return;
+		if (!episode?.brief || episode.nudged || episode.model !== refOf(ctx.model) || hasPendingMessages(ctx)) {
+			clearContinuation();
+			return;
+		}
+		const last = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" || entry.type === "custom_message");
+		const message = last?.type === "message" ? last.message : undefined;
+		const evidence = message?.role === "assistant" && message.stopReason === "stop" &&
+			refOf({ provider: message.provider, id: message.model }) === episode.model && unfinishedWork(message.content);
+		if (!evidence) {
+			clearContinuation();
+			return;
+		}
+		const leaf = ctx.sessionManager.getLeafId();
+		const grace = loadConfig()?.idleNudgeGraceSeconds ?? 90;
+		const delay = Number.isFinite(grace) && grace >= 0 && grace * 1000 <= 0x7fffffff ? grace * 1000 : 90_000;
+		nudgeTimer = setTimeout(() => {
+			nudgeTimer = undefined;
+			if (continuation !== episode) return;
+			try {
+				if (!ctx.isIdle() || hasPendingMessages(ctx) || ctx.sessionManager.getLeafId() !== leaf ||
+					refOf(ctx.model) !== episode.model || !loadConfig() || isLimited(episode.model)) {
+					clearContinuation();
+					return;
+				}
+				episode.nudged = true;
+				pi.sendMessage({ customType: NUDGE_TYPE, content: `You ended the turn but work remains: ${evidence}. Continue now; if you are blocked on a human-only item, ask via user_questions and say so. Respect the user's scope, stop conditions, and approvals.`, display: true }, { triggerTurn: true });
+			} catch {
+				// The captured runtime context may be stale by the time the timer fires.
+				if (continuation === episode) clearContinuation();
+			}
+		}, delay);
+		nudgeTimer.unref?.();
+	}
+
 	let lastLimitHeaders: { at: number; provider?: string; headers: Record<string, string> } | undefined;
 	let stalledLimit: StalledLimit | undefined;
 	let checkingRecovery = false;
@@ -713,12 +780,15 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 	}
 
 	/** Pre-emptive switch away from a marked provider, or back once the mark has expired. */
-	async function preempt(ctx: ExtensionContext, requested = false): Promise<void> {
+	async function preempt(ctx: ExtensionContext, requested = false, pendingWork = false): Promise<void> {
 		const config = loadConfig();
 		const current = refOf(ctx.model);
 		if (!config || !current) return;
 
-		if (await restoreOriginalModel(ctx, config, current, requested)) return;
+		if (await restoreOriginalModel(ctx, config, current, requested)) {
+			clearContinuation();
+			return;
+		}
 
 		if (manualRef && manualRef === current) return; // the user's own choice is never pre-empted
 		const currentProvider = splitRef(current).provider;
@@ -738,19 +808,20 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 			notify(ctx, `provider-fallback: ${currentProvider} is limited but switching to ${target} failed: ${failure}`, "warning");
 			return;
 		}
+		if (pendingWork) armContinuation(target);
 		rememberOriginal(ctx, { ref: originalRef ?? current, reason, destination: target, until });
 		const text = `provider-fallback: ${currentProvider} limited (${formatUntil(until)} left); using ${target} instead of ${current} (${allowance}).`;
 		recordHeadlessSwitch(ctx, { text, from: current, to: target, until });
 		notify(ctx, text, "warning");
 	}
 
-	async function checkRestore(ctx: ExtensionContext): Promise<void> {
+	async function checkRestore(ctx: ExtensionContext, pendingWork = false): Promise<void> {
 		const signals = readJson<Record<string, number>>(restorePath()) ?? {};
 		const provider = originalRef && splitRef(originalRef).provider;
 		const newer = (key: string) => Number.isFinite(signals[key]) && signals[key] > (seenRestore[key] ?? 0);
 		const requested = !!provider && (newer("*") || newer(provider));
 		seenRestore = signals;
-		if (requested) await preempt(ctx, true);
+		if (requested) await preempt(ctx, true, pendingWork);
 	}
 
 	pi.registerCommand?.("provider-restore", {
@@ -776,7 +847,7 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 
 	pi.on("turn_start", async (_event, ctx) => {
 		request = { at: Date.now(), gen: selectionGen };
-		await checkRestore(ctx);
+		await checkRestore(ctx, true);
 	});
 
 	/** A reload / context reset loses the in-memory originalRef and pin: take them from the latest persisted entries. */
@@ -797,6 +868,7 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 
 	pi.on("session_start", async (_event, ctx) => {
 		clearStall();
+		clearContinuation();
 		fallbacksThisPrompt = 0;
 		pendingContinue = false;
 		isMain = ctx.hasUI;
@@ -817,11 +889,12 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 		if (isMain || !processMainLineage().length) setProcessMainLineage(lineage);
 		if (isMain) loadPersisted(ctx);
 		publishState();
-		await preempt(ctx);
+		await preempt(ctx, false, hasPendingMessages(ctx));
 	});
 
 	pi.on("session_shutdown", async () => {
 		clearStall();
+		clearContinuation();
 		originalRef = undefined;
 		renderStatus(); // clears the widget
 		uiCtx = undefined;
@@ -829,21 +902,38 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 		isMain = false;
 	});
 
-	pi.on("input", async () => { clearStall(); });
+	pi.on("input", async () => { clearStall(); clearContinuation(); });
+	pi.on("session_tree", async () => { clearContinuation(); });
 
-	pi.on("before_agent_start", async (_event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		clearStall();
+		const isNudge = event.messageType === "custom" && event.message.customType === NUDGE_TYPE;
+		if (!isNudge && continuation?.brief) clearContinuation();
 		fallbacksThisPrompt = 0;
 		pendingContinue = false;
-		await checkRestore(ctx);
-		await preempt(ctx);
+		await checkRestore(ctx, true);
+		await preempt(ctx, false, true);
 		renderStatus(); // surfaces the stale-extension hint
 	});
 
 	pi.on("model_select", async (event, ctx) => {
-		if (event.source === "restore" || isOwnSelect(event.model)) return;
+		if (event.source !== "restore" && isOwnSelect(event.model)) return;
+		clearContinuation();
+		if (event.source === "restore") return;
 		forgetOriginal(ctx);
 		if (ctx.hasUI) adoptManualSelection(refOf(event.model) ?? "");
+	});
+
+	// Request-only: every context build needs the cached brief, including retries and requests after tools.
+	// Index 0 stays stable as history grows and leaves tool calls adjacent to their results.
+	pi.on("context", async (event, ctx) => {
+		const episode = continuation;
+		if (!episode || refOf(ctx.model) !== episode.model || ctx.signal?.aborted) return;
+		episode.brief ??= {
+			role: "custom", customType: BRIEF_TYPE, display: false, timestamp: Date.now(),
+			content: continuationBrief(event.messages, ctx.sessionManager.getSessionId()),
+		};
+		return { messages: [{ ...episode.brief }, ...event.messages] };
 	});
 
 	pi.on("after_provider_response", async (event, ctx) => {
@@ -853,10 +943,13 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 	// A new model request is starting (pi's retry or our continuation): the pending one is consumed.
 	pi.on("agent_start", async () => {
 		pendingContinue = false;
+		if (nudgeTimer) clearContinuation();
 	});
 
-	pi.on("agent_settled", async () => {
+	pi.on("agent_settled", async (event, ctx) => {
 		if (stalledLimit) recoveryWatch.schedule();
+		if (event.aborted) clearContinuation();
+		else if (continuation) scheduleNudge(ctx);
 	});
 
 	/** A successful request proves its model works: expire the marks that predate the request (never a fresher one). */
@@ -946,6 +1039,7 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 
 		fallbacksThisPrompt++;
 		pendingContinue = true;
+		armContinuation(target);
 		rememberOriginal(ctx, { ref: originalRef ?? from, reason, destination: target, until });
 		const text = `provider-fallback: ${from} ${what} (${formatUntil(until)}); continuing on ${target} (${allowance}).`;
 		notify(ctx, text, "warning");

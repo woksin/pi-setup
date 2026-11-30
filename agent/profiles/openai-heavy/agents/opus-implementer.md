@@ -5,7 +5,7 @@ description: Implementation worker (GPT-6 Astra, high) for work where the shape 
 color: magenta
 model: openai-codex/gpt-6-astra
 thinking: high
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter, pi-browser-use]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false
 prompt_mode: replace
 ---

@@ -5,9 +5,8 @@ description: 'Content writer (GPT-6 Astra, high) for LinkedIn posts, blog posts,
 color: pink
 model: openai-codex/gpt-6-astra
 thinking: high
-tools: read, write, edit, grep, find, ls, ext:dist
-extensions: [kill-guard, dist, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
-# pi-web-access declares its entry as "./dist", so pi-subagents names it "dist" (not "pi-web-access").
+tools: read, write, edit, grep, find, ls, ext:pi-web-access
+extensions: [kill-guard, pi-web-access, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: true
 prompt_mode: append
 ---

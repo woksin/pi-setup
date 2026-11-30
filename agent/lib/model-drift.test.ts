@@ -70,6 +70,7 @@ function harness(opts: { dir: string; hasUI?: boolean; model?: typeof A; entries
 	const appended: { type: string; data: any }[] = [];
 	const entries: unknown[] = [...(opts.entries ?? [])];
 	const ctx: any = {
+		hasPendingMessages: () => false,
 		hasUI: opts.hasUI ?? true,
 		model: opts.model ?? A,
 		ui: { setStatus: (_k: string, t: string | undefined) => statuses.push(t), notify: () => {} },

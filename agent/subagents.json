@@ -4,5 +4,7 @@
   "maxConcurrent": 10,
   "maxConcurrentForeground": 2,
   "scopeModels": true,
+  "disableDefaultAgents": true,
+  "fallbackSubagent": "general-purpose",
   "agentMentions": "direct"
 }

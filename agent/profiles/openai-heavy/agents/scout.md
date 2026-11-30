@@ -5,9 +5,8 @@ description: 'Read-only research helper (GPT-6.1 Terra, medium) with web search 
 color: cyan
 model: openai-codex/gpt-6.1-terra
 thinking: medium
-tools: read, grep, find, ls, ext:dist
-extensions: [kill-guard, dist, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
-# pi-web-access declares its entry as "./dist", so pi-subagents names it "dist" (not "pi-web-access").
+tools: read, grep, find, ls, ext:pi-web-access
+extensions: [kill-guard, pi-web-access, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: false
 prompt_mode: append
 ---
