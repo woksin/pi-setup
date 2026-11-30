@@ -8,7 +8,8 @@
 # npm install in ~/.pi/agent/npm runs automatically (--skip-npm to skip).
 # agent/launchd/*.plist are templates and are not installed; see README.
 set -eu
-dir="$(cd "$(dirname "$0")" && pwd)"
+case "$0" in */*) dir="${0%/*}" ;; *) dir=. ;; esac
+dir="$(cd "$dir" && pwd)"
 # shellcheck source=installer/bootstrap/preflight.sh
 . "$dir/installer/bootstrap/preflight.sh"
 ps_preflight "$@"
