@@ -211,6 +211,39 @@ test("credential fields in grep and rg record shapes stay masked", () => {
 	}
 });
 
+test("grep views redact values without changing locations, colour around the value, or code", () => {
+	const value = ["qB7vR3mL", "8kW2jN5z"].join("");
+	const reset = "\x1b[m\x1b[K";
+	const paint = (code: string, part: string) => `\x1b[${code}m\x1b[K${part}${reset}`;
+	const location = paint("35", "app.yaml") + paint("36", ":") + paint("32", "3") + paint("36", ":");
+	const highlightedKey = `db_${paint("01;31", "password")}: `;
+	const cases = [
+		["HEAD:app.yaml:3:db_password: ", value],
+		["main:deploy/app.env:7:API_TOKEN=", value],
+		["HEAD:app.yaml:db_password: ", value],
+		["dir:with/app.yaml:3:db_password: ", value],
+		["2024-01-02T10:11:12Z app.yaml:3:db_password: ", value],
+		[location + "db_password: ", value],
+		[highlightedKey, value],
+		[location + highlightedKey, value],
+		["results:\r\nHEAD:" + location + highlightedKey + "\x1b[31m", value.slice(0, 8) + reset + value.slice(8), reset + "\nend"],
+		["a.ts:12:  password: z.string().min(8),"],
+		["a.cs:12:    public string Password { get; set; }"],
+		["HEAD:README.md:3:no secrets here"],
+		[location + "  " + paint("01;31", "password") + ": z.string().min(8),"],
+	] as const;
+	for (const [before, secret = "", after = ""] of cases) {
+		const source = before + secret + after;
+		const expected = secret ? `${before}[REDACTED:connection-string]${after}` : source;
+		for (const mode of [undefined, "outbound"] as const) {
+			const result = scan(source, [], { mode });
+			assert.equal(result.text, expected, JSON.stringify(before));
+			assert.equal(result.count, secret ? 1 : 0, JSON.stringify(before));
+		}
+		if (secret) assert.equal(scan(source, [`^${value}$`]).text, source, JSON.stringify(before));
+	}
+});
+
 test("a grep source-line exemption needs an empty call, not an open parenthesis", () => {
 	const value = ["42:Lemon", "pie("].join("");
 	for (const mode of [undefined, "outbound"] as const) {
