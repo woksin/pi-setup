@@ -20,12 +20,14 @@ Goal: the shortest useful feedback loop. Spend time only on what changes the out
 
 Unknown: pick the higher tier. Security-relevant changes are never below B.
 
+<!-- pi-setup:cratis:start -->
 ## Two kinds of Cratis work
 
 The Cratis AI corpus installer (`cratis ai`) picks the rules and skills per repository profile; follow what it installed in the repo.
 
 - **Applications built on the Cratis platform** (Ada, Direct, Studio, …): the risk lives in the event model / Screenplay — event types, commands, read models and how they flow. Spend review effort there, before code. Implementation is recipe-driven (how to use Chronicle, Arc, Arc React, Components); add a Given/When/Then spec only for a new or changed command outcome or view that existing specs do not cover, no extra review. Where a corpus rule demands more specs, this policy is the intent; report the conflict.
 - **Platform repositories** (Chronicle, Arc, Fundamentals, Components, Arc.TypeScript, Arc.Go, …): public API and runtime behaviour are contracts for every consumer. Specs cover caller-visible behaviour; breaking changes are majors.
+<!-- pi-setup:cratis:end -->
 
 ## Tests
 

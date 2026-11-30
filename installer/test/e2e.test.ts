@@ -27,7 +27,7 @@ describe("install (e2e)", () => {
     assert.match(run.stdout, /^Health check: /m);
     const user = JSON.parse(readFileSync(piPath(box, "user.json"), "utf8"));
     assert.deepEqual(user, { githubUser: "einari", reposRoot: join(box.root, "repos") });
-    assert.match(readFileSync(piPath(box, "AGENTS.md"), "utf8"), /--add-assignee einari/);
+    assert.match(readFileSync(piPath(box, "AGENTS.md"), "utf8"), /Assign `einari`/);
     assert.equal(readFileSync(piPath(box, "profiles/ACTIVE"), "utf8"), "balanced\n");
     assert.ok(readdirSync(join(box.home, ".agents/skills")).includes("github-issue-hygiene"));
     const npm = stubLog(box).filter((l) => l.startsWith("npm install"));

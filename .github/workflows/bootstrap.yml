@@ -10,6 +10,7 @@ on:
       - tests/test_bootstrap.py
       - .github/workflows/release-assets.yml
       - installer/**
+      - agent/AGENTS.md
       - tests/container/**
       - .github/workflows/bootstrap.yml
   schedule:
@@ -28,6 +29,19 @@ jobs:
       - uses: actions/checkout@v5
       - run: shellcheck -s sh install.sh bootstrap.sh tools/release-asset.sh installer/bootstrap/preflight.sh tests/container/inside.sh
       - run: shellcheck tests/container/run.sh
+
+  installer-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+        working-directory: installer
+      - run: npm test
+        working-directory: installer
 
   bootstrap-host:
     runs-on: ubuntu-latest

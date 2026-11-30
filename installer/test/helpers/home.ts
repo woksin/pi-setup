@@ -69,6 +69,8 @@ function realPython(): string {
 
 function writeStubs(box: Sandbox): void {
   for (const name of ["jq", "rg", "fd", "gitleaks", "rtk", "docker", "tmux"]) script(box.stubs, name, "exit 0");
+  // A real dotnet writes telemetry and machine-id caches into HOME, which breaks the HOME snapshots.
+  script(box.stubs, "dotnet", "echo 11.0.100");
   script(box.stubs, "pi", `echo "pi $*" >> "$STUB_LOG"
 case "$1" in
   --version) echo 1.4.0; exit 0 ;;

@@ -33,7 +33,7 @@ test("a clean plan starts with user.json and installs rendered files; applying i
   assert.equal(actions[0].path, join(h, ".pi/agent/user.json"));
   assert.equal((await apply(ctxFor(h), actions, opts)).code, 0);
   assert.deepEqual([...new Set(plan(h).map((a) => a.op))].sort(), ["adopt", "chmod-x"]);
-  assert.match(readFileSync(join(h, ".pi/agent/AGENTS.md"), "utf8"), /--add-assignee einari/);
+  assert.match(readFileSync(join(h, ".pi/agent/AGENTS.md"), "utf8"), /Assign `einari`/);
   assert.ok(statSync(join(h, ".pi/agent/local-packages/pi-questions/dist/cli.js")).mode & 0o100);
   assert.ok(lstatSync(join(h, ".pi/agent/skills/ai-work-lifecycle")).isSymbolicLink());
 });

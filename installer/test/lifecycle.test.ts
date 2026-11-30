@@ -102,12 +102,12 @@ describe("manifest and re-runs (lifecycle e2e)", () => {
     const mine = readFileSync(skill);
     const run = install(box, ARGS(box, "another-user"));
     assert.equal(run.status, 0, run.stdout + run.stderr);
-    assert.match(readFileSync(piPath(box, "AGENTS.md"), "utf8"), /--add-assignee another-user/);
+    assert.match(readFileSync(piPath(box, "AGENTS.md"), "utf8"), /Assign `another-user`/);
     const dirs = backupDirs(box);
     assert.equal(dirs.length, 1);
     assert.ok(readFileSync(piPath(box, ".pi-setup/backups", dirs[0], "AGENTS.md")).equals(agents));
     assert.ok(readFileSync(skill).equals(mine));
-    assert.match(readFileSync(`${skill}.pi-setup-new`, "utf8"), /--add-assignee another-user/);
+    assert.match(readFileSync(`${skill}.pi-setup-new`, "utf8"), /PRs assign another-user/);
     assert.deepEqual(findBackups(box.home), []);
   });
 
