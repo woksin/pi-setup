@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gateExitInText, hasHedge, integrityWarnings, isFailedStatus, lastGateExit, parseNotifications, readLastGateExit, readTail } from "./subagent-integrity.ts";
+import { gateExitInText, hasHedge, integrityWarnings, isFailedStatus, lastGateExit, overrideNotice, parseNotifications, readLastGateExit, readTail } from "./subagent-integrity.ts";
 import { ResultTracker } from "../extensions/subagent-result-guard.ts";
 
 const tool = (text: string, toolName = "bash") => JSON.stringify({ type: "message", message: { role: "toolResult", toolName, content: [{ type: "text", text }] } });
@@ -184,4 +184,16 @@ test("expansion is decided once: a record that later vanishes cannot turn a refu
   } finally {
     set(undefined);
   }
+});
+
+test("overrideNotice discloses only parameters the agent file outranked", () => {
+  const cases: Array<[Parameters<typeof overrideNotice>[0], string | undefined]> = [
+    [undefined, undefined],
+    [{ modelId: "claude-fable-5-2", thinking: "medium" }, undefined],
+    [{ modelId: "claude-fable-5-2", thinking: "medium", requestedModel: "anthropic/claude-opus-5-5", requestedThinking: "xhigh" },
+      'Note: model "anthropic/claude-opus-5-5" ignored, runs on claude-fable-5-2; thinking "xhigh" ignored, runs at medium (the agent type pins it).'],
+    [{ modelId: "gpt-6.2-sol", thinking: "high", requestedThinking: "low" }, 'Note: thinking "low" ignored, runs at high (the agent type pins it).'],
+    [{ thinking: "high", requestedThinking: "high" }, undefined],
+  ];
+  for (const [invocation, expected] of cases) assert.equal(overrideNotice(invocation), expected, JSON.stringify(invocation));
 });

@@ -94,3 +94,23 @@ export function integrityWarnings(
   }
   return warnings;
 }
+
+export interface InvocationLike { modelName?: string; modelId?: string; thinking?: string; requestedModel?: string; requestedThinking?: string }
+
+/**
+ * pi-subagents records a model/thinking parameter that the agent file outranked
+ * (requestedModel/requestedThinking) but shows it only in its UI widgets.
+ * Tell the calling model too, so it does not report the wrong model or effort.
+ */
+export function overrideNotice(invocation: InvocationLike | undefined): string | undefined {
+  if (!invocation) return undefined;
+  const parts: string[] = [];
+  if (invocation.requestedModel) {
+    const used = invocation.modelId ?? invocation.modelName ?? "the agent file's model";
+    parts.push(`model "${invocation.requestedModel}" ignored, runs on ${used}`);
+  }
+  if (invocation.requestedThinking && invocation.requestedThinking !== invocation.thinking) {
+    parts.push(`thinking "${invocation.requestedThinking}" ignored, runs at ${invocation.thinking ?? "the agent file's level"}`);
+  }
+  return parts.length ? `Note: ${parts.join("; ")} (the agent type pins it).` : undefined;
+}

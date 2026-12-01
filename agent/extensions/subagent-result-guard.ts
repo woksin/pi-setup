@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { isGuardOff } from "../lib/guards.ts";
-import { integrityWarnings, parseNotifications, type Notification } from "../lib/subagent-integrity.ts";
+import { integrityWarnings, overrideNotice, parseNotifications, type InvocationLike, type Notification } from "../lib/subagent-integrity.ts";
 import { argsOf, executableCommands } from "./wait-guard.ts";
 import { logError } from "../lib/output-cap.ts";
 import { expandNotification, oversizedReport, type NotifyRecord } from "../lib/subagent-notify.ts";
@@ -23,7 +23,7 @@ const OUTPUT_HELP = "subagent-results: raw task transcript reads through bash ar
 const TRUNCATION = "...(truncated, use get_subagent_result for full output)";
 const decode = (text: string) => text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
-type RegistryRecord = NotifyRecord & { type?: string; handle?: string; alias?: string; sessionFile?: string };
+type RegistryRecord = NotifyRecord & { type?: string; handle?: string; alias?: string; sessionFile?: string; invocation?: InvocationLike };
 
 /** The documented pi-subagents manager registry exposes records by id; fails open when absent. */
 function registryRecord(id: string): RegistryRecord | undefined {
@@ -208,6 +208,9 @@ export default function (pi: ExtensionAPI) {
     const details = event.details as { id?: string } | undefined;
     const id = details?.id;
     if (id) tracker.alias(id, event.input.name);
+    // Disclose a model/thinking parameter the agent file outranked (upstream tintinweb/pi-subagents#182).
+    const notice = id ? overrideNotice(registryRecord(id)?.invocation) : undefined;
+    return notice ? { content: [...event.content, { type: "text" as const, text: notice }] } : undefined;
   });
   pi.on("tool_call", shellGuard((event, ctx, executionCwd) => {
     const input = event.input as { agent_id?: string; verbose?: boolean; wait?: boolean; command?: string; resume?: string };
