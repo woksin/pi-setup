@@ -5,8 +5,8 @@ description: Read-only software architect (Claude Sonnet 5.5, medium) for bounde
 tools: read, bash, grep, find, ls
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: false
-model: openai-codex/gpt-6.2-astra
-thinking: high
+model: anthropic/claude-sonnet-5-5
+thinking: medium
 prompt_mode: replace
 ---
 # CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS

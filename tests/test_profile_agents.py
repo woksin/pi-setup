@@ -25,6 +25,32 @@ class ProfileAgentBodies(unittest.TestCase):
                 self.assertEqual(body(path), body(shared), f"{profile}/{path.name}: body differs from agent/agents/{path.name}")
 
 
+class BalancedRouting(unittest.TestCase):
+    def test_balanced_and_shared_roles_use_the_same_pins(self):
+        balanced = ROOT / "agent/profiles/balanced/agents"
+        groups = (
+            ("anthropic/claude-haiku-5-5", "low", "Explore ops"),
+            ("anthropic/claude-haiku-5-5", "medium", "scout slice-implementer"),
+            ("anthropic/claude-sonnet-5-5", "low", "grunt prose-editor"),
+            ("anthropic/claude-sonnet-5-5", "medium", "general-purpose careful-implementer doc-writer Plan"),
+            ("anthropic/claude-opus-5-5", "high", "planner"),
+            ("anthropic/claude-opus-5-5", "medium", "content-writer"),
+            ("anthropic/claude-fable-5-2", "medium", "opus-implementer reviewer"),
+            ("openai-codex/gpt-6.2-sol", "high", "implementer sol-reviewer"),
+            ("openai-codex/gpt-6.2-sol", "medium", "cleanup-steward cratis-cli"),
+            ("openai-codex/gpt-6.2-astra", "high", "second-opinion"),
+        )
+        for folder in (balanced, AGENTS):
+            for model, thinking, names in groups:
+                for name in names.split():
+                    with self.subTest(folder=folder, agent=name):
+                        text = (folder / f"{name}.md").read_text(encoding="utf-8")
+                        header = FRONTMATTER.match(text)
+                        self.assertIsNotNone(header)
+                        fields = dict(re.findall(r"^(model|thinking): (.+)$", header[0], re.MULTILINE))
+                        self.assertEqual((fields["model"], fields["thinking"]), (model, thinking))
+
+
 class CodexFallbacks(unittest.TestCase):
     def test_every_routed_codex_model_has_a_claude_equivalent(self):
         agent = ROOT / "agent"
@@ -128,8 +154,8 @@ class LeanProfile(unittest.TestCase):
             "ops": ("anthropic/claude-haiku-5-5", "low"),
             "scout": ("anthropic/claude-haiku-5-5", "medium"),
             "Explore": ("anthropic/claude-haiku-5-5", "low"),
-            "implementer": ("openai-codex/gpt-6.1-sol", "high"),
-            "reviewer": ("anthropic/claude-opus-5-5", "medium"),
+            "implementer": ("openai-codex/gpt-6.2-sol", "high"),
+            "reviewer": ("anthropic/claude-fable-5-2", "medium"),
         }
         for name, (model, thinking) in expected.items():
             with self.subTest(agent=name):

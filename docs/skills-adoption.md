@@ -36,7 +36,7 @@ installed copies.
   - Native lifecycle: `Agent` with `sol-reviewer`, background completion,
     `get_subagent_result`, resume of a finished agent. No Codex CLI, `wait_agent` or
     `stop_agent`. The host has a UI stop only, so the skill asks the user to stop.
-  - Identity: the enabled `sol-reviewer` (pinned `openai-codex/gpt-6.1-sol`) must be
+  - Identity: the enabled `sol-reviewer` (pinned `openai-codex/gpt-6.2-sol` by default and in `balanced`) must be
     confirmed from the Agent result. A fallback or unknown identity is Incomplete.
   - Read-only reviewer and a self-contained brief, because `sol-reviewer` runs without skills.
   - Hard cap of three attempts, with no five-round extension and no `force`.

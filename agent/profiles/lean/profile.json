@@ -1,5 +1,5 @@
 {
-  "summary": "Opt-in lean: Sonnet workers, Haiku evidence, Opus review, Sol implementation.",
+  "summary": "Opt-in lean: Sonnet workers, Haiku evidence, Fable review, Sol implementation.",
   "requires": [
     "anthropic",
     "openai-codex"

@@ -68,74 +68,7 @@
     ]
   },
   "profiles": {
-    "balanced": {
-      "models": {
-        "reviewer": "anthropic/claude-opus-5-5",
-        "sol-reviewer": "openai-codex/gpt-6.1-sol",
-        "second-opinion": "openai-codex/gpt-6-astra"
-      },
-      "sides": {
-        "claude": {
-          "agentType": "reviewer",
-          "name": "Opus 5.5"
-        },
-        "gpt": {
-          "agentType": "sol-reviewer",
-          "name": "GPT-6.1 Sol"
-        }
-      },
-      "deepSides": {
-        "gpt": {
-          "agentType": "second-opinion",
-          "name": "GPT-6 Astra"
-        }
-      },
-      "quickSides": {
-        "claude": {
-          "agentType": "reviewer",
-          "name": "Opus 5.5"
-        },
-        "gpt": {
-          "agentType": "sol-reviewer",
-          "name": "GPT-6.1 Sol"
-        }
-      },
-      "authors": {
-        "claude": "claude",
-        "gpt": "gpt"
-      },
-      "sameAuthorVerifier": {
-        "side": "claude",
-        "author": "gpt",
-        "agentType": "second-opinion",
-        "name": "GPT-6 Astra"
-      },
-      "description": "Cross-provider code/work review (Opus 5.5 + GPT-6.1 Sol; GPT-6 Astra with deep: true); only blocking findings gate, verified by the other provider",
-      "whenToUse": "Reviewing a diff, change set, document or plan before it is merged or published; pass author, round and full SHAs.",
-      "phases": [
-        {
-          "title": "Review",
-          "detail": "Opus 5.5 and GPT-6.1 Sol (Astra in deep mode) review independently, plus a cross-provider security lens"
-        },
-        {
-          "title": "Verify",
-          "detail": "each finding is challenged by the other provider"
-        }
-      ],
-      "fullSummary": [
-        "Full mode (default): Claude Opus 5.5 (`reviewer`) and GPT-6.1 Sol (`sol-reviewer`, high)",
-        "review independently; each one's findings are then checked by the OTHER provider,",
-        "which tries to refute them. Only findings that survive are reported as confirmed.",
-        "The Opus review runs at the reviewer agent's medium effort (Opus 5.5 medium >= xhigh, Oct 2026);",
-        "verification runs at each agent's default effort."
-      ],
-      "deepSummary": [
-        "Deep mode (`deep: true`): the GPT side uses GPT-6 Astra (`second-opinion`, high) instead of",
-        "Sol, for both its review and its verification of Opus's findings. Reserve it for",
-        "security-sensitive, concurrency/algorithmic or large cross-cutting changes — it costs",
-        "considerably more OpenAI budget."
-      ]
-    },
+    "balanced": {},
     "balanced-openai": {
       "models": {
         "reviewer": "anthropic/claude-opus-5-5",
@@ -204,74 +137,7 @@
         "considerably more OpenAI budget."
       ]
     },
-    "lean": {
-      "models": {
-        "reviewer": "anthropic/claude-opus-5-5",
-        "sol-reviewer": "openai-codex/gpt-6.1-sol",
-        "second-opinion": "openai-codex/gpt-6-astra"
-      },
-      "sides": {
-        "claude": {
-          "agentType": "reviewer",
-          "name": "Opus 5.5"
-        },
-        "gpt": {
-          "agentType": "sol-reviewer",
-          "name": "GPT-6.1 Sol"
-        }
-      },
-      "deepSides": {
-        "gpt": {
-          "agentType": "second-opinion",
-          "name": "GPT-6 Astra"
-        }
-      },
-      "quickSides": {
-        "claude": {
-          "agentType": "reviewer",
-          "name": "Opus 5.5"
-        },
-        "gpt": {
-          "agentType": "sol-reviewer",
-          "name": "GPT-6.1 Sol"
-        }
-      },
-      "authors": {
-        "claude": "claude",
-        "gpt": "gpt"
-      },
-      "sameAuthorVerifier": {
-        "side": "claude",
-        "author": "gpt",
-        "agentType": "second-opinion",
-        "name": "GPT-6 Astra"
-      },
-      "description": "Cross-provider code/work review (Opus 5.5 + GPT-6.1 Sol; GPT-6 Astra with deep: true); only blocking findings gate, verified by the other provider",
-      "whenToUse": "Reviewing a diff, change set, document or plan before it is merged or published; pass author, round and full SHAs.",
-      "phases": [
-        {
-          "title": "Review",
-          "detail": "Opus 5.5 and GPT-6.1 Sol (Astra in deep mode) review independently, plus a cross-provider security lens"
-        },
-        {
-          "title": "Verify",
-          "detail": "each finding is challenged by the other provider"
-        }
-      ],
-      "fullSummary": [
-        "Full mode (default): Claude Opus 5.5 (`reviewer`) and GPT-6.1 Sol (`sol-reviewer`, high)",
-        "review independently; each one's findings are then checked by the OTHER provider,",
-        "which tries to refute them. Only findings that survive are reported as confirmed.",
-        "The Opus review runs at the reviewer agent's medium effort (Opus 5.5 medium >= xhigh, Oct 2026);",
-        "verification runs at each agent's default effort."
-      ],
-      "deepSummary": [
-        "Deep mode (`deep: true`): the GPT side uses GPT-6 Astra (`second-opinion`, high) instead of",
-        "Sol, for both its review and its verification of Opus's findings. Reserve it for",
-        "security-sensitive, concurrency/algorithmic or large cross-cutting changes — it costs",
-        "considerably more OpenAI budget."
-      ]
-    },
+    "lean": {},
     "balanced-anthropic": {
       "models": {
         "reviewer": "anthropic/claude-opus-5-5",
