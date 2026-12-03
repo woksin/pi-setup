@@ -2,6 +2,8 @@
 
 `provider-fallback.json` controls equivalents/chains and provider limits. Provider limit marks live in `.provider-limits.json` beside the agent config. Automatic expiry restores the remembered original model unless `restoreWhenExpired` is false.
 
+The GPT-6.2 Sol and Astra pairs already cover the `balanced` profile and shared defaults. Keep legacy Codex pairs for other profiles and models still listed by the registry; those pairs are not the primary routes for those Claude models.
+
 ## Provider pins
 
 `providerPins` (in `provider-fallback.json`) and the machine-local `provider-pins.json` beside it (not published; override path with `PI_PROVIDER_PINS`) map a session id, or a prefix of at least 8 characters, to a provider: `{ "<session id>": "openai-codex" }`. A pinned session never switches, pre-empts or restores to another provider. Same-provider chain entries still apply; with none it stays put on a limit and `resumeAfterLimit` continues it when the limit clears. Subagents inherit the pin: persisted ones and forks through their session header's `parentSession`, in-memory ones from the root session of their process (the UI session, or the first session of a headless process). Pin root sessions; a pin on an intermediate subagent reaches only its persisted descendants. Pins are read on every check; a running session picks up code changes after `/reload`. Agent types pinned to a Claude model still run on Claude in a pinned session (the pin only governs fallback), so a session that must stay on GPT uses GPT-pinned agent types.

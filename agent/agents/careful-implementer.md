@@ -1,7 +1,7 @@
 ---
 name: careful-implementer
 display_name: Careful implementer
-description: Behaviour-preserving implementation worker for existing-code changes where regressions, weak tests, UI behaviour or user-facing text matter. Use for well-scoped bug fixes and changes that must keep everything else intact.
+description: Behaviour-preserving implementation worker (Claude Sonnet 5.5, medium) for existing-code changes where regressions, weak tests, UI behaviour or user-facing text matter. Use for well-scoped bug fixes and changes that must keep everything else intact.
 color: cyan
 model: anthropic/claude-sonnet-5-5
 thinking: medium
