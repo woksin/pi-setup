@@ -1,11 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { handoffActive, inboxFiles, inboxWakeConfig, wakeContent, type ExecWatch } from "../lib/inbox-wake.ts";
+import { firstRunSince, handoffActive, inboxFiles, inboxWakeConfig, wakeContent, type ExecWatch } from "../lib/inbox-wake.ts";
 import { parkedStatus } from "./inbox-rearm.ts";
 
 type Config = NonNullable<ReturnType<typeof inboxWakeConfig>>;
 type Session = {
 	ctx: ExtensionContext;
 	config: Config;
+	env: NodeJS.ProcessEnv;
 	id: string;
 	holds: Set<"compaction" | "tree">;
 	warnings: Set<string>;
@@ -16,6 +17,7 @@ type Options = {
 	env?: NodeJS.ProcessEnv;
 	exec?: ExecWatch;
 	later?: (fn: () => void, ms: number) => () => void;
+	now?: () => number;
 };
 
 function after(fn: () => void, ms: number): () => void {
@@ -50,7 +52,7 @@ export function createInboxWake(opts: Options = {}) {
 			try {
 				if (held(session)) return;
 				// A hold can start during a scan. Keep any files it already consumed for later delivery.
-				if (!session.pending.length) session.pending = await inboxFiles(executable, lane, env, opts.exec);
+				if (!session.pending.length) session.pending = await inboxFiles(executable, lane, session.env, opts.exec);
 				if (active !== session || !session.pending.length || held(session)) return;
 				const files = session.pending;
 				pi.sendMessage({ customType: "inbox-wake", content: wakeContent(lane, files), display: true, details: { lane, files } },
@@ -82,7 +84,10 @@ export function createInboxWake(opts: Options = {}) {
 			if (!ctx.hasUI) return;
 			const config = inboxWakeConfig(env);
 			if (!config) return;
-			active = { ctx, config, id: ctx.sessionManager.getSessionId(), holds: new Set(), warnings: new Set(), pending: [] };
+			// Without a marker, inbox-watch reports messages since this cutoff instead of swallowing them.
+			const since = firstRunSince(ctx.sessionManager.getBranch?.() ?? [], (opts.now ?? Date.now)(), env);
+			const sessionEnv = { ...env, INBOX_FIRST_RUN_SINCE: String(since) };
+			active = { ctx, config, env: sessionEnv, id: ctx.sessionManager.getSessionId(), holds: new Set(), warnings: new Set(), pending: [] };
 			schedule(active, 5000);
 		});
 		pi.on("session_before_compact", () => { active?.holds.add("compaction"); });

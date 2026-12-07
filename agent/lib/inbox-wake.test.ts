@@ -7,14 +7,14 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createInboxWake } from "../extensions/inbox-wake.ts";
-import type { ExecWatch } from "./inbox-wake.ts";
+import { firstRunSince, type ExecWatch } from "./inbox-wake.ts";
 import { tempDir } from "./test-tmp.ts";
 
 const agentDir = fileURLToPath(new URL("../", import.meta.url));
 const id = "test-session";
 const filename = "L0-to-L9-topic.md";
 
-function lane(options: { env?: NodeJS.ProcessEnv; hasUI?: boolean; exec?: ExecWatch } = {}) {
+function lane(options: { env?: NodeJS.ProcessEnv; hasUI?: boolean; exec?: ExecWatch; now?: number; branch?: unknown[] } = {}) {
 	const inbox = tempDir("inbox-wake-");
 	const statuses = join(inbox, "status");
 	mkdirSync(statuses);
@@ -28,6 +28,7 @@ function lane(options: { env?: NodeJS.ProcessEnv; hasUI?: boolean; exec?: ExecWa
 		env,
 		exec: (...call) => { calls.push(call); options.exec?.(...call); },
 		later: (fn, ms) => { timers.set(fn, ms); return () => { timers.delete(fn); }; },
+		...(options.now === undefined ? {} : { now: () => options.now! }),
 	})({
 		on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler),
 		sendMessage: (...args: Parameters<ExtensionAPI["sendMessage"]>) => messages.push(args),
@@ -35,7 +36,7 @@ function lane(options: { env?: NodeJS.ProcessEnv; hasUI?: boolean; exec?: ExecWa
 	function emit(event: string) {
 		handlers.get(event)?.({}, {
 			hasUI: options.hasUI ?? true,
-			sessionManager: { getSessionId: () => id },
+			sessionManager: { getSessionId: () => id, getBranch: () => options.branch ?? [] },
 			ui: { notify: (msg: string, level: string) => { assert.equal(level, "warning"); warnings.push(msg); } },
 		});
 	}
@@ -69,7 +70,9 @@ test("an idle lane starts promptly and wakes once with the files reported by inb
 	const [[file, args, opts, done]] = w.calls;
 	assert.equal(file, join(agentDir, "bin", "inbox-watch"));
 	assert.deepEqual(args, ["L9"]);
-	assert.equal(opts.env, w.env);
+	const { INBOX_FIRST_RUN_SINCE: since, ...passed } = opts.env;
+	assert.deepEqual(passed, w.env);
+	assert.match(String(since), /^\d+$/);
 	assert.equal(opts.timeout, 30_000);
 	const files = Array.from({ length: 22 }, (_, i) => `L0-to-L9-topic-${i}.md`);
 	done(null, `${files.join("\n")}\n`, "");
@@ -231,4 +234,50 @@ test("the real inbox-watch first arms a marker and then wakes for a new file", a
 	assert.equal(scans.length, 2);
 	await scans[1];
 	assertWake(w.messages, [filename]);
+});
+
+test("the first-run cutoff is the earlier of the last assistant turn and 6 h ago, at most 24 h back", () => {
+	const now = Date.parse("2026-12-07T20:00:00Z");
+	const turn = (at: string) => ({ type: "message", timestamp: at, message: { role: "assistant" } });
+	const at = (iso: string) => Date.parse(iso) / 1000;
+	assert.equal(firstRunSince([], now), at("2026-12-07T14:00:00Z"));
+	assert.equal(firstRunSince([turn("2026-12-07T19:59:00Z")], now), at("2026-12-07T14:00:00Z"));
+	assert.equal(firstRunSince([turn("2026-12-07T09:00:00Z"), { type: "custom" }], now), at("2026-12-07T09:00:00Z"));
+	assert.equal(firstRunSince([turn("2026-12-01T09:00:00Z")], now), at("2026-12-06T20:00:00Z"));
+	assert.equal(firstRunSince([], now, { INBOX_WAKE_FIRST_RUN_HOURS: "1" }), at("2026-12-07T19:00:00Z"));
+});
+
+function realLane(now?: number) {
+	const scans: Promise<void>[] = [];
+	const w = lane({
+		now,
+		env: { PATH: process.env.PATH, HOME: process.env.HOME, INBOX_SETTLE_SECONDS: "0" },
+		exec: (file, args, options, done) => scans.push(new Promise(resolve => {
+			execFile(file, args, options, (...result) => { done(...result); resolve(); });
+		})),
+	});
+	return { w, scans };
+}
+
+test("the real inbox-watch reports messages already unread before its first run instead of baselining them", async () => {
+	const { w, scans } = realLane();
+	writeFileSync(join(w.inbox, filename), "Unread before install\n");
+	writeFileSync(join(w.inbox, "L9-to-L0-reply.md"), "Sent by this lane\n");
+	await new Promise(resolve => setTimeout(resolve, 3100)); // past inbox-watch's documented 2 s re-report overlap
+	w.tick();
+	await scans[0];
+	assert.ok(existsSync(join(w.inbox, "L9-inbox.marker")));
+	assertWake(w.messages, [filename]);
+	w.tick();
+	await scans[1];
+	assert.equal(w.messages.length, 1); // reported once, then marked
+});
+
+test("the real inbox-watch still baselines messages from before the first-run cutoff", async () => {
+	const { w, scans } = realLane(Date.now() + 8 * 3_600_000); // cutoff 2 h in the future: every file is older
+	writeFileSync(join(w.inbox, filename), "Old message\n");
+	w.tick();
+	await scans[0];
+	assert.deepEqual(w.messages, []);
+	assert.deepEqual(w.warnings, []);
 });

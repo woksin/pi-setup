@@ -21,6 +21,28 @@ export function inboxWakeConfig(env: NodeJS.ProcessEnv) {
 	return { lane, executable, agentDir, intervalMs };
 }
 
+const HOUR_MS = 3_600_000;
+
+/**
+ * Cutoff (epoch seconds) for inbox-watch's first run without a marker: files changed after it are
+ * reported instead of being baselined silently. The earlier of the last assistant turn and 6 h ago
+ * (default `INBOX_WAKE_FIRST_RUN_HOURS`), never more than 24 h back.
+ */
+export function firstRunSince(entries: readonly any[], nowMs: number, env: NodeJS.ProcessEnv = {}): number {
+	const hours = Number(env.INBOX_WAKE_FIRST_RUN_HOURS?.trim() || "6");
+	const window = Number.isFinite(hours) && hours >= 0 ? Math.min(hours, 24) * HOUR_MS : 6 * HOUR_MS;
+	let lastTurn = Number.POSITIVE_INFINITY;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+		const at = Date.parse(entry.timestamp);
+		if (Number.isFinite(at)) lastTurn = at;
+		break;
+	}
+	const since = Math.max(nowMs - 24 * HOUR_MS, Math.min(lastTurn, nowMs - window));
+	return Math.floor(since / 1000);
+}
+
 export function handoffActive(sessionId: string, agentDir: string): boolean {
 	try {
 		const path = join(agentDir, "context-budget", "status", `${sessionId}.json`);

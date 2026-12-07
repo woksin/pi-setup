@@ -32,6 +32,8 @@ Environment:
   INBOX_SETTLE_SECONDS      quiet window before reporting a burst (default 15, 0 = off)
   INBOX_SETTLE_MAX_SECONDS  cap on that wait (default 45)
   INBOX_PASSIVE_TTL_HOURS   BCAST-* files older than this are dropped (default 24)
+  INBOX_FIRST_RUN_SINCE     epoch seconds; without a marker, report inbound files changed after it
+                            instead of baselining every existing file silently
 Names: URGENT/STOP tokens skip the wait; BCAST-* files never wake, only ride along.
 Examples:
   inbox-watch L15              # first run creates the marker and exits 1
@@ -214,14 +216,15 @@ def load_marker():
         raise
 
 
-def write_marker(baseline):
+def write_marker(baseline, cutoff=None):
     temporary = f"{marker}.tmp.{uuid.uuid4().hex}"
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
     try:
         with os.fdopen(fd, "w") as target:
             json.dump(baseline, target)
             target.flush()
-            cutoff = (Path(start).stat().st_mtime_ns // 1_000_000_000 - 2) * 1_000_000_000
+            if cutoff is None:
+                cutoff = (Path(start).stat().st_mtime_ns // 1_000_000_000 - 2) * 1_000_000_000
             os.utime(target.fileno(), ns=(cutoff, cutoff))
         quarantine_marker()
         os.replace(temporary, marker)
@@ -232,8 +235,8 @@ def write_marker(baseline):
             pass
 
 
-def initial_baseline():
-    cutoff = Path(start).stat().st_mtime_ns
+def initial_baseline(cutoff=None):
+    cutoff = Path(start).stat().st_mtime_ns if cutoff is None else cutoff
     baseline = {}
     for path in Path(".").glob("*.md"):
         try:
@@ -248,6 +251,10 @@ def initial_baseline():
 
 if mode == "record":
     write_marker(initial_baseline())
+elif mode == "record-since":
+    since = int(os.environ["INBOX_FIRST_RUN_SINCE"]) * 1_000_000_000
+    since = min(since, Path(start).stat().st_mtime_ns)
+    write_marker(initial_baseline(since), since)
 elif mode == "set":
     baseline, _, recovered = load_marker()
     write_marker(initial_baseline() if recovered else baseline)
@@ -266,13 +273,17 @@ else:
         write_marker(initial_baseline())
 PY
 }
+first_since=${INBOX_FIRST_RUN_SINCE:-}
+[[ $first_since =~ ^[0-9]{1,12}$ ]] || first_since=
 if [[ ! -e $mark && ! -L $mark ]]; then
-    initial_files record && set_mark || { printf 'inbox-watch: cannot create marker\n' >&2; exit 2; }
-    exit 1
-fi
-if [[ ! -e $mark && ! -L $mark ]]; then
-    initial_files record && set_mark || { printf 'inbox-watch: cannot create marker\n' >&2; exit 2; }
-    exit 1
+    if [[ -n $first_since ]]; then
+        # First run with a cutoff: baseline only files from before it, so inbound
+        # messages written after it are reported now instead of silently swallowed.
+        initial_files record-since || { printf 'inbox-watch: cannot create marker\n' >&2; exit 2; }
+    else
+        initial_files record && set_mark || { printf 'inbox-watch: cannot create marker\n' >&2; exit 2; }
+        exit 1
+    fi
 fi
 args=(. -maxdepth 1 -type f -name '*.md')
 # has LIST ID: LIST is "-a-b-c-"; ID may itself contain dashes (R-AI).
