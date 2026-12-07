@@ -180,7 +180,7 @@ export default function inboxRearm(pi: ExtensionAPI): void {
 		const lost = lostWatch(history, jobs);
 		if (!lost || reminded.has(lost.id)) return;
 		reminded.add(lost.id); // One continuation per completion: no retry loop if starting a watch is denied.
-		const text = `Inbox watch ${lost.id} for ${lane} finished and no replacement is recorded. Before ending this turn, re-arm with the exact call below, then end the turn (do not poll; empty timeouts re-arm themselves):\njob_watch(${JSON.stringify(withQuietTimeouts(lost.params))})\nIf re-arming is blocked, report the blocker; do not silently drop the inbox.`;
+		const text = `Inbox watch ${lost.id} for ${lane} finished and no replacement is recorded. If inbox-wake is enabled, it wakes the lane automatically and re-arming is optional. Otherwise, before ending this turn, re-arm with the exact call below, then end the turn (do not poll; empty timeouts re-arm themselves):\njob_watch(${JSON.stringify(withQuietTimeouts(lost.params))})\nIf inbox-wake is disabled and re-arming is blocked, report the blocker; do not silently drop the inbox.`;
 		ctx.ui?.notify(text, "warning");
 		return { continue: true, entries: [...event.entries, { type: "custom_message" as const, customType: "inbox-rearm", content: text, display: true }] };
 	});
