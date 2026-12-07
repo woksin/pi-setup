@@ -62,6 +62,12 @@ Other operator authority commands:
 
 Only the repository coordinator may change authority, unless the operator explicitly appends `--override` and confirms. `revoke writer` also removes the session's grants; `revoke session` removes bindings, writers and grants. Writer conflicts require revoke before reassignment. Configured forbidden targets match an exact case-insensitive `owner/repo/#number`; they are not inferred from unrelated quoted issue numbers.
 
+## Train-only PR delivery (explicit opt-in)
+
+From the registered coordinator's interactive Pi session, use `/lane-policy train on [candidate-branch]` to enroll this repository and optionally pin its candidate. `/lane-policy train candidate <branch>` changes the pin; omitting the branch leaves delivery pending. `/lane-policy train off` is an operator decision to unenroll, not a workaround for a denial. Use `/lane-policy status` to inspect the current owner and pin. Owner and pin changes advance the authority revision; check existing grants after changes.
+
+A lane hands off its branch, exact SHA, verification and release-note bullets. Normal PR creation in an enrolled repository needs the real coordinator session, the pinned open candidate and its current manifest and checkout, plus the existing exact lane permission. Missing or stale authority does not permit item PRs. A model fallback or resume does not grant authority. The registered owner uses the permitted push and Pi's native `publish` tool. Standalone `pi-publish` and `pi-train ship` cannot create or ship an enrolled train without a verified Pi actor; standalone dry-run/status and existing read and local-preparation paths remain available. No change to unenrolled repositories or automatic activation is implied.
+
 ## Candidate exception grants (human coordinator only)
 
 A human at the repository coordinator's interactive TUI can approve one exact non-integration branch with one command:

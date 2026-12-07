@@ -12,7 +12,7 @@ const dynamic = (value: string) => /[$`*?{}<>\n]/.test(value);
 const unparsed = (error: unknown, publication = false) => publication
   ? `Candidate guard: unparsed publication, allowed (${(error as Error).message})`
   : `Candidate guard: unparsed, allowed (${(error as Error).message})`;
-const prCreate = (tokens: string[]) => basename(tokens[0] ?? '') === 'gh' && tokens[1] === 'pr' && tokens[2] === 'create';
+const prCreate = (tokens: string[]) => basename(tokens[0] ?? '') === 'gh' && tokens[1] === 'pr' && ['create', 'new'].includes(tokens[2] ?? '');
 const valueFlags = new Set(['-a', '--assignee', '-B', '--base', '-b', '--body', '-F', '--body-file',
   '-H', '--head', '-l', '--label', '-m', '--milestone', '-p', '--project', '-R', '--repo',
   '--recover', '-r', '--reviewer', '-T', '--template', '-t', '--title']);

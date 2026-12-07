@@ -241,8 +241,8 @@ function freeze<T>(value: T): T {
 	return value;
 }
 /** Classify API targets without allowing encoded paths or enterprise prefixes to bypass the rule. */
-function apiTarget(input: RecordValue): { path: string; query: URLSearchParams } {
-	const endpoint = decodeURIComponent(input.endpoint as string).replace(/^\/+/, "").replace(/^api\/v3\//i, "");
+export function apiTarget(value: string): { path: string; query: URLSearchParams } {
+	const endpoint = decodeURIComponent(value).replace(/^\/+/, "").replace(/^api\/v3\//i, "");
 	const [path, query = ""] = endpoint.split("?", 2);
 	const normalized = path.split("#", 1)[0].split("/").filter(part => part && part !== ".").join("/").replace(/^api\/v3\//i, "");
 	return { path: normalized.toLowerCase(), query: new URLSearchParams(query) };
@@ -251,7 +251,7 @@ function issueTextField(name: string): boolean {
 	return /^(body|title)(?:\[|$)/i.test(name);
 }
 function validateApiAppendOnly(input: RecordValue, payload: string | undefined, source: string): void {
-	const { path, query } = apiTarget(input);
+	const { path, query } = apiTarget(input.endpoint as string);
 	const fields = input.fields as ApiField[] | undefined;
 	if (/^(patch|put|delete)$/i.test(input.method as string)) {
 		if (/^repos\/[^/]+\/[^/]+\/(?:issues|pulls)\/comments\/[^/]+$/.test(path)
