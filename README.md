@@ -185,7 +185,7 @@ For build performance and disk cleanup, use `~/.pi/agent/bin/dev-doctor`; doctor
 
 `settings.json`, `models.json` and the other JSON configs are only written when they don't exist yet. `efficiency.json` and `context-budget.json` follow the same rule. Restart pi afterwards.
 
-`inbox-watch` resolves its directory at runtime: `INBOX_DIR` first, then a non-empty `orchMessagesDir` string in `~/.pi/agent/user.json`, then `~/.pi/agent/inbox`. Missing, malformed or empty settings use the fallback; no script edit is needed.
+`inbox-watch` resolves its directory at runtime: `INBOX_DIR` first, then a non-empty `orchMessagesDir` string in `~/.pi/agent/user.json`, then `~/.pi/agent/inbox`. Missing, malformed or empty settings use the fallback; no script edit is needed. In lane main sessions, the `inbox-wake` extension runs `inbox-watch`, advances the same marker and wakes the lane when messages arrive, without a `job_watch`. Set `INBOX_WAKE_SECONDS` to change the 120-second interval or to `0` to disable automatic wake.
 
 Both `~/.local/bin` and `~/.pi/agent/bin` must be on PATH. The installer prints a shell-specific snippet when either is missing and **does not edit shell profiles by default**. Add it yourself or opt in with `--edit-shell-profile` (append-only, idempotent; zsh `.zshrc`, bash `.bash_profile` on macOS/`.bashrc` on Linux, fish `config.fish`). Restart your shell afterwards.
 
@@ -417,7 +417,7 @@ The lessons behind the global rules are in [docs/operating-lessons.md](docs/oper
 | `bin/pi-affected` | Picks affected .NET projects with pinned dotnet-affected and conservative fallback rules, writing a solution filter for iteration only. Try `pi-affected --json`; Tier 1 and delivery gates stay whole-solution. See [affected-project selection](docs/reference.md#affected-project-selection). |
 | `bin/dev-doctor`, `dev-doctor.example.json` | Bounded diagnostics and safe, fused cleanup for old exited/label-owned containers and temporary browsers. |
 | `bin/docker-guardian` | macOS: checks that Docker Desktop answers every 2 minutes, restarts it within a budget, removes dead containers and old build cache, only removes superseded semver tags/dangling old images under the narrow rule below. Run it from the launchd template in `launchd/`. |
-| `bin/inbox-watch` | Polls a directory of files that parallel agent sessions use as messages; pair it with one `job_watch`. Set `INBOX_DIR`. |
+| `bin/inbox-watch`, `extensions/inbox-wake.ts` | Scan the inbox and wake lane main sessions automatically. Set `INBOX_DIR` to select the inbox. |
 | `bin/gpt-meter` | Read-only spend meter for OpenAI usage from session logs. |
 | `launchd/` | Templates for the `docker-guardian`, `pi-cleanup`, `secret-sweep` and `disk-growth` schedules (placeholders instead of my user name). |
 | `context-budget.json`, `efficiency.json`, `provider-fallback.json`, `subagents.json`, `mcp-adapter.json` | Default configs for the extensions and packages above. |
