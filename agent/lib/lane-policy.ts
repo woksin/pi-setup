@@ -20,6 +20,8 @@ export interface Repository {
 	common: string;
 	slug: string;
 	coordinator: string;
+	/** Absent is legacy; an empty record is enrolled but has no candidate yet. */
+	trainDelivery?: { candidate?: string };
 	bindings: Binding[];
 	writers: { session: string; branch: string; actions: Action[] }[];
 	grants: Grant[];
@@ -28,7 +30,7 @@ export interface Policy { version: 1; revision: number; acknowledgements: Acknow
 export interface Identity { common: string; root: string; branch: string }
 export interface Context { cwd: string; session: string; name?: string }
 export type Loaded = { policy: Policy; error?: undefined } | { policy?: undefined; error: string };
-export const policyPath = () => join(homedir(), ".pi/agent/lane-policy/policy.json");
+export const policyPath = (home = homedir()) => join(home, ".pi/agent/lane-policy/policy.json");
 export const emptyPolicy = (): Policy => ({ version: 1, revision: 0, acknowledgements: [], repositories: [], forbidden: [] });
 const object = (x: unknown): x is Record<string, any> => !!x && typeof x === "object" && !Array.isArray(x);
 const text = (x: unknown): x is string => typeof x === "string" && x.length > 0 && !/[\x00-\x1f]/.test(x);
@@ -41,6 +43,15 @@ const exceptionReason = (value: unknown): value is string => nonblank(value) && 
 function exceptionBranch(branch: string): boolean {
 	if (!/^[\w][\w./-]*$/.test(branch) || branch.startsWith("refs/") || branch === "HEAD" || branch.includes("..")) return false;
 	return branch.split("/").every(part => !!part && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock"));
+}
+export function isTrainDeliveryBranch(branch: unknown): branch is string {
+	return nonblank(branch) && exceptionBranch(branch) && !protectedBranch(branch);
+}
+function validateTrainDelivery(repo: Record<string, unknown>): void {
+	if (!Object.hasOwn(repo, "trainDelivery")) return;
+	const delivery = repo.trainDelivery;
+	if (!object(delivery) || Object.keys(delivery).some(key => key !== "candidate")) throw new Error("invalid train delivery policy");
+	if (Object.hasOwn(delivery, "candidate") && !isTrainDeliveryBranch(delivery.candidate)) throw new Error("invalid train delivery policy");
 }
 function validateException(g: Grant): void {
 	if (!exceptionFields.some(key => Object.hasOwn(g, key))) return;
@@ -58,6 +69,7 @@ export function validatePolicy(x: unknown): asserts x is Policy {
 	for (const r of x.repositories) {
 		if (!object(r) || !text(r.common) || !isAbsolute(r.common) || !text(r.slug) || !/^[\w.-]+\/[\w.-]+$/.test(r.slug) || !text(r.coordinator)
 			|| !Array.isArray(r.bindings) || !Array.isArray(r.writers) || !Array.isArray(r.grants)) throw new Error("invalid repository policy");
+		validateTrainDelivery(r);
 		for (const b of r.bindings) if (!object(b) || !text(b.session) || !text(b.lane) || !text(b.branch) || !actions(b.actions)) throw new Error("invalid binding");
 		for (const w of r.writers) if (!object(w) || !text(w.session) || !text(w.branch) || !actions(w.actions) || !r.bindings.some((b: Binding) => b.session === w.session && b.branch === w.branch && w.actions.every((a: Action) => b.actions.includes(a)))) throw new Error("invalid writer");
 		for (const g of r.grants) if (!object(g) || !text(g.session) || !actions([g.action]) || !text(g.target) || !Number.isSafeInteger(g.expires) || g.expires <= 0 || !Number.isSafeInteger(g.revision) || g.revision < 1 || g.revision > x.revision || !r.bindings.some((b: Binding) => b.session === g.session && b.actions.includes(g.action))) throw new Error("invalid grant");
@@ -151,8 +163,9 @@ function canonical(path: string): string {
 	try { return join(realpathSync(at), ...suffix); } catch { return resolve(path); }
 }
 const CRITICAL_SOURCES = ["guards.json", "lib/guards.ts", "extensions/guards.ts", "lib/lane-policy.ts", "extensions/lane-policy.ts",
-	"lib/candidate-guard.ts", "extensions/train-guard.ts", "lib/publisher.ts", "lib/publish-request.ts", "lib/publish-scan.ts",
+	"lib/candidate-guard.ts", "lib/train-pr-authority.ts", "lib/train-publication.ts", "extensions/train-guard.ts", "lib/publisher.ts", "lib/publish-request.ts", "lib/publish-scan.ts",
 	"lib/publish-guard.ts", "lib/shell-invocations.ts", "lib/secret-mask.ts", "extensions/publish.ts", "extensions/publish-guard.ts", "bin/pi-publish",
+	"bin/pi-train", "lib/pi-train.mjs", "lib/train-ship.mjs",
 	// publish-guard.ts imports its shell tokenizer from wait-guard, which loads guards.ts and orchestration.ts.
 	"extensions/wait-guard.ts", "lib/orchestration.ts"];
 function criticalPaths(): string[] {
@@ -223,16 +236,29 @@ export function mcpReason(ctx: Context | undefined, name: string, server = "", i
 	const action = /merge/i.test(capability) ? "pr-merge" : /(?:pull|pr).*create|create.*(?:pull|pr)/i.test(capability) ? "pr-create" : /issue/i.test(capability) ? "issue-write" : /push/i.test(capability) ? "push" : "pr-comment";
 	if (repo || (!ctx && policy.repositories.length)) return denial(policy, repo, ctx, action, ctx ? identity(ctx.cwd)?.branch ?? "" : "", "GitHub-write MCP capability is deny-only; use a supported direct publication command.");
 }
-interface Admission { file?: string; branchExists?: boolean; force?: boolean; noFollowTags?: boolean }
+type TrainGrant = "candidate" | "exception";
+interface Admission { file?: string; branchExists?: boolean; force?: boolean; noFollowTags?: boolean; trainGrant?: TrainGrant }
 function exceptionRoute(action: Action, session: string, branch: string): string {
 	if (!["push", "pr-create"].includes(action)) return "";
 	return ` Human-only coordinator TUI: /lane-policy exception ${session} urgent-fix ${branch} 30 <reason> or /lane-policy exception ${session} major ${branch} 30 <reason>. This allows unlimited matching pushes and PR-create attempts until expiry or revocation (default 30, maximum 60 minutes); push requires --no-follow-tags. Revoke: /lane-policy revoke grants ${session}. The lane cannot grant itself authority; otherwise use the train/orchestrator handoff.`;
 }
-function publicationGrant(policy: Policy, r: Repository, ctx: Context, action: Action, branch: string, target: string): Grant {
-	if (!r.bindings.some(b => b.session === ctx.session && b.branch === branch && b.actions.includes(action))) throw new Error(`Session is not bound for ${action}.`);
-	if (!r.writers.some(w => w.session === ctx.session && w.branch === branch && w.actions.includes(action))) throw new Error(`Session is not the writer for ${action}.`);
-	const matches = r.grants.filter(g => g.session === ctx.session && g.action === action && g.target === target && g.revision === policy.revision && g.expires > Date.now());
-	const grant = matches.find(g => !g.kind) ?? matches[0];
+const assigned = (r: Repository, key: "bindings" | "writers", session: string, action: Action, branch: string) =>
+	r[key].some(row => row.session === session && row.branch === branch && row.actions.includes(action));
+type GrantTarget = Pick<Grant, "session" | "action" | "target">;
+const currentGrant = (g: Grant, { session, action, target }: GrantTarget, revision: number) =>
+	g.session === session && g.action === action && g.target === target && g.revision === revision && g.expires > Date.now();
+function selectPublicationGrant(grants: Grant[], repo: Repository, trainGrant?: TrainGrant): Grant | undefined {
+	const ordinary = grants.find(g => !g.kind);
+	if (trainGrant === "candidate") return ordinary;
+	if (trainGrant === "exception") return grants.find(g => g.kind && g.by === repo.coordinator);
+	return ordinary ?? grants[0];
+}
+function publicationGrant(policy: Policy, r: Repository, ctx: Context, action: Action, branch: string, target: string, trainGrant?: TrainGrant): Grant {
+	if (!assigned(r, "bindings", ctx.session, action, branch)) throw new Error(`Session is not bound for ${action}.`);
+	if (!assigned(r, "writers", ctx.session, action, branch)) throw new Error(`Session is not the writer for ${action}.`);
+	const exact = { session: ctx.session, action, target };
+	const matches = r.grants.filter(g => currentGrant(g, exact, policy.revision));
+	const grant = selectPublicationGrant(matches, r, trainGrant);
 	if (!grant) throw new Error(`No current-revision unexpired ${action} grant for ${target}.`);
 	return grant;
 }
@@ -244,6 +270,15 @@ function validateExceptionPublication(policy: Policy, repo: Repository, grant: G
 	if (!admission.noFollowTags) throw new Error("Exception pushes require explicit --no-follow-tags to prevent implicit tag publication.");
 	if (!admission.branchExists) throw new Error("Exception push requires an existing local refs/heads branch, not a tag or unresolved ref.");
 }
+/** Use only a freshly validated policy and its resolved repository. Do not log grant metadata. */
+export function hasTrainPrException(policy: Policy, repo: Repository, session: string, branch: string): boolean {
+	const action = "pr-create", exact = { session, action, target: branch } as const;
+	if (!assigned(repo, "bindings", session, action, branch) || !assigned(repo, "writers", session, action, branch)) return false;
+	const grant = repo.grants.find(g => g.kind && g.by === repo.coordinator && currentGrant(g, exact, policy.revision));
+	if (!grant) return false;
+	try { validateExceptionPublication(policy, repo, grant, {}); return true; }
+	catch { return false; }
+}
 function permit(policy: Policy, r: Repository, ctx: Context, action: Action, branch: string, target: string, admission: Admission = {}): string | undefined {
 	try {
 		// No authorization survives an earlier hook, shell expansion or execution assessment.
@@ -252,10 +287,10 @@ function permit(policy: Policy, r: Repository, ctx: Context, action: Action, bra
 		const current = loaded.policy!;
 		const repo = current.repositories.find(repo => repo.common === r.common && repo.slug === r.slug);
 		if (!repo) throw new Error("Repository is no longer enrolled.");
-		const grant = publicationGrant(current, repo, ctx, action, branch, target);
+		const grant = publicationGrant(current, repo, ctx, action, branch, target, admission.trainGrant);
 		if (grant.kind) {
 			validateExceptionPublication(current, repo, grant, admission);
-			orchLog("lane-policy", "exception-admission", `id=${grant.id} kind=${grant.kind} session=${ctx.session} action=${action} branch=${branch} revision=${current.revision} expires=${grant.expires} by=${grant.by} reason=${grant.reason}`);
+			if (!admission.trainGrant) orchLog("lane-policy", "exception-admission", `id=${grant.id} kind=${grant.kind} session=${ctx.session} action=${action} branch=${branch} revision=${current.revision} expires=${grant.expires} by=${grant.by} reason=${grant.reason}`);
 		}
 	} catch (error) {
 		return denial(policy, r, ctx, action, branch, (error as Error).message) + exceptionRoute(action, ctx.session, branch);
@@ -263,13 +298,17 @@ function permit(policy: Policy, r: Repository, ctx: Context, action: Action, bra
 }
 const protectedBranch = (branch: string) => /^(main|master|develop|development|integration|release(?:\/.*)?)$/.test(branch);
 const forbidden = (policy: Policy, slug: string, target: string) => policy.forbidden.some(x => x.toLowerCase() === `${slug}/#${target}`.toLowerCase());
-function option(args: string[], long: string, short: string): string | undefined {
+export function ghOptionValues(args: string[], long: string, short: string): string[] {
 	const values: string[] = [];
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === long || args[i] === short) values.push(args[++i] ?? "");
 		else if (args[i].startsWith(`${long}=`)) values.push(args[i].slice(long.length + 1));
 		else if (args[i].startsWith(short) && args[i] !== short) values.push(args[i].slice(short.length));
 	}
+	return values;
+}
+function option(args: string[], long: string, short: string): string | undefined {
+	const values = ghOptionValues(args, long, short);
 	return values.length === 1 ? values[0] : values.length ? "?" : undefined;
 }
 interface GitTarget { cwd: string; args: string[]; targeted: boolean; error?: string }
@@ -360,7 +399,7 @@ function ghAction(args: string[]): string | undefined {
 	if (kind === "issue") return ["edit", "close", "reopen", "comment", "delete", "transfer", "pin", "unpin", "develop", "lock", "unlock"].includes(verb) ? "issue-write" : `issue-${verb ?? "write"}`;
 	return `${kind ?? "github"}-write`;
 }
-function ghArguments(raw: string[]): string[] {
+export function ghArguments(raw: string[]): string[] {
 	const args = [...raw], prefix: string[] = [];
 	while (args[0] === "-R" || args[0] === "--repo" || /^(?:--repo=|-R.)/.test(args[0] ?? "")) {
 		const flag = args.shift()!;
@@ -404,7 +443,15 @@ function publicationTarget(request: PublishRequest): string | undefined {
 }
 /** Typed tool/execute admission shares the raw gh authorizer, never a new grant surface. */
 export function assessPublication(value: unknown, ctx: Context, file = policyPath()): string | undefined {
-	if (isGuardOff("lane-policy")) return;
+	if (!isGuardOff("lane-policy")) return assessPublicationRequest(value, ctx, file);
+}
+/** Opt-in train delivery always requires the existing lane grant, even when advisory guards are off. */
+interface TrainAdmission { revision: number; via: TrainGrant }
+export function assessManagedTrainLane(request: Extract<PublishRequest, { kind: "pr-create" }>, ctx: Context, admitted: TrainAdmission): boolean {
+	const file = policyPath();
+	return !assessPublicationRequest(request, ctx, file, admitted) && loadPolicy(file).policy?.revision === admitted.revision;
+}
+function assessPublicationRequest(value: unknown, ctx: Context, file: string, train?: TrainAdmission): string | undefined {
 	try {
 		const request = validateRequest(value);
 		if (request.kind === "check") return;
@@ -414,7 +461,8 @@ export function assessPublication(value: unknown, ctx: Context, file = policyPat
 		// API (and any other) writes are admitted by target repository, not by the session's cwd binding.
 		const target = publicationTarget(request);
 		const namedScope = loaded.policy!.repositories.some(r => r.slug.toLowerCase() === target?.toLowerCase());
-		return ghCommand(loaded.policy!, ctx, ghArgs, namedScope, { file });
+		if (train && (!namedScope || loaded.policy!.revision !== train.revision)) return "Lane policy: train authority changed.";
+		return ghCommand(loaded.policy!, ctx, ghArgs, namedScope, { file, trainGrant: train?.via });
 	} catch { return "Lane policy: invalid publication request."; }
 }
 function publicationArguments(words: string[]): string[] | undefined {
@@ -689,6 +737,14 @@ function mintException(policy: Policy, repo: Repository, args: string[], ctx: Co
 		id: randomUUID(), kind: kind as "urgent-fix" | "major", reason, by: ctx.session });
 }
 
+function changeTrainDelivery(repo: Repository, [command, candidate, ...rest]: string[]): void {
+	if (rest.length || !["on", "candidate", "off"].includes(command) || (command === "off" && candidate !== undefined)) throw new Error("Usage: train on [branch] | train candidate [branch] | train off");
+	if ((command === "on") === !!repo.trainDelivery) throw new Error(repo.trainDelivery ? "Train delivery is already enrolled; use train candidate." : "Train delivery is not enrolled; use train on.");
+	if (command === "off") { delete repo.trainDelivery; return; }
+	if (candidate !== undefined && !isTrainDeliveryBranch(candidate)) throw new Error("Train delivery requires an exact non-integration branch.");
+	repo.trainDelivery = candidate === undefined ? {} : { candidate };
+}
+
 /** Only invoked by the operator slash-command boundary, never by tool calls. */
 function mutateAuthority(policy: Policy, words: string[], ctx: Context, id: Identity): void {
 	const [verb, ...args] = words;
@@ -705,6 +761,10 @@ function mutateAuthority(policy: Policy, words: string[], ctx: Context, id: Iden
 		if (override || args.includes("--override")) throw new Error("Exception grants do not support --override; only the coordinator's human TUI confirmation may mint them.");
 		if (repo.coordinator !== ctx.session) throw new Error("Only this repository's coordinator may mint exception grants.");
 		mintException(policy, repo, args, ctx); return;
+	}
+	if (verb === "train") {
+		if (override || repo.coordinator !== ctx.session) throw new Error("Only this repository's coordinator may change train delivery; use coordinator transfer first.");
+		changeTrainDelivery(repo, args); return;
 	}
 	if (repo.coordinator !== ctx.session && !override) throw new Error("Only this repository's coordinator may mutate policy (operator --override requires confirmation).");
 	if (verb === "coordinator" && args.length === 1) { repo.coordinator = args[0]; return; }

@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
+import { EventEmitter } from "node:events";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { ACTIONS, acknowledge, assessCommand, assessPublication, emptyPolicy, identity, loadPolicy, mutate, mcpReason, policyContext, policyFile, policyPath, policyStore, savePolicy, validatePolicy, type Policy, type Context } from "./lane-policy.ts";
 import laneExtension from "../extensions/lane-policy.ts";
-import publishExtension from "../extensions/publish.ts";
+import publishExtension, { cliMain } from "../extensions/publish.ts";
 import guardsExtension from "../extensions/guards.ts";
+import trainExtension from "../extensions/train-guard.ts";
+import { manifestPath } from "./train-manifest.mjs";
+import { publish, type PublisherChild } from "./publisher.ts";
 import { setGuards } from "./guards.ts";
 
 // Fresh fixtures stay under .ai-work; never point tests at the operator's policy or repositories.
@@ -20,6 +25,7 @@ interface GitRepository {
 	common: string;
 	gitDir: string;
 	branch: string;
+	head?: string;
 	remote: { origin?: string; push?: string[] };
 }
 class FakeGit {
@@ -68,7 +74,16 @@ class FakeGit {
 			if (branch === state.branch) return "";
 			throw this.error("not a valid branch ref", 1);
 		}
+		if (query.startsWith("rev-parse --verify refs/heads/")) {
+			const branch = query.slice("rev-parse --verify refs/heads/".length, -"^{commit}".length);
+			if (state.branch === branch && state.head) return state.head;
+			throw this.error("not a valid commit", 1);
+		}
 		switch (query) {
+			case "config --get core.hooksPath": throw this.error("core.hooksPath is not configured", 1);
+			case "rev-parse --verify HEAD^{commit}": return state.head ?? "";
+			case "remote get-url --all origin": return state.remote.origin ?? "";
+			case "symbolic-ref --quiet HEAD": return `refs/heads/${this.branch(state)}`;
 			case "rev-parse --git-common-dir": return state.common;
 			case "rev-parse --git-dir": return state.gitDir;
 			case "rev-parse --show-toplevel": return state.root;
@@ -422,6 +437,42 @@ test("atomic persistence detects concurrent change and occupied lock without ste
 	assert.throws(() => savePolicy(policy, JSON.stringify(policy)), /EEXIST/);
 	assert.equal(readFileSync(`${policyPath()}.lock`, "utf8"), "someone else");
 });
+test("train enrollment, candidate rotation, clearing and rollback are explicit authority revisions shared by worktrees", () => {
+	store();
+	assert.equal(Object.hasOwn(loadPolicy().policy!.repositories[0], "trainDelivery"), false);
+	const worktree = join(home, "candidate"); fakeGit.worktree(repo, worktree, "train/today");
+	const actor = { cwd: worktree, session: policy.repositories[0].coordinator };
+	const id = fixtureIdentity(worktree);
+	for (const [words, expected] of [
+		[["train", "on"], {}],
+		[["train", "candidate", "train/today"], { candidate: "train/today" }],
+		[["train", "candidate", "train/tomorrow"], { candidate: "train/tomorrow" }],
+		[["train", "candidate"], {}],
+		[["train", "off"], undefined],
+	] as const) {
+		const before = JSON.stringify(policy), revision = policy.revision;
+		mutate(policy, [...words], actor, id);
+		assert.equal(policy.revision, revision + 1);
+		assert.throws(() => savePolicy({ ...policy, revision }, before));
+		savePolicy(policy, before);
+		assert.deepEqual(loadPolicy().policy!.repositories.find(r => r.common === fixtureIdentity(repo).common)?.trainDelivery, expected);
+	}
+});
+
+test("train enrollment refuses worker mutations and invalid branch or metadata without changing legacy state", () => {
+	const id = fixtureIdentity(repo), actor = { ...ctx, session: policy.repositories[0].coordinator };
+	assert.throws(() => mutate(policy, ["train", "on", "train/today"], ctx, id));
+	assert.throws(() => mutate(policy, ["train", "on", "train/today", "--override"], ctx, id));
+	for (const branch of ["main", "release/today", "HEAD", "refs/heads/train", "other:train", "train..today", "train//today", "train/bad.lock", "train\n"]) {
+		assert.throws(() => mutate(policy, ["train", "on", branch], actor, id), branch);
+	}
+	for (const trainDelivery of [null, [], false, { candidate: null }, { candidate: "release/today" }, { candidates: ["train/today"] }]) {
+		assert.throws(() => validatePolicy({ ...policy, repositories: [{ ...policy.repositories[0], trainDelivery }] }));
+	}
+	assert.equal(policy.revision, 1);
+	assert.equal(Object.hasOwn(policy.repositories[0], "trainDelivery"), false);
+});
+
 test("canonical policy paths and source files cannot be model-written", async () => {
 	store(); const alias = join(home, "alias"); symlinkSync(join(home, ".pi/agent/lane-policy"), alias);
 	assert.equal(policyFile(join(alias, "policy.json"), outside), true);
@@ -756,7 +807,7 @@ test("reading policy/guard config and writing .ai-work messages that mention it 
 
 const livePaths = () => { const agent = join(home, ".pi/agent"); return { agent, guards: join(agent, "lib/guards.ts"), laneLib: join(agent, "lib/lane-policy.ts"), laneExt: join(agent, "extensions/lane-policy.ts"), json: join(agent, "guards.json"), store: policyPath() }; };
 
-const publicationSources = ["extensions/wait-guard.ts", "lib/orchestration.ts", "guards.json", "lib/guards.ts", "extensions/guards.ts", "lib/lane-policy.ts", "extensions/lane-policy.ts", "lib/candidate-guard.ts", "extensions/train-guard.ts", "lib/publisher.ts", "lib/publish-request.ts", "lib/publish-scan.ts", "lib/publish-guard.ts", "lib/secret-mask.ts", "extensions/publish.ts", "extensions/publish-guard.ts", "bin/pi-publish"];
+const publicationSources = ["extensions/wait-guard.ts", "lib/orchestration.ts", "guards.json", "lib/guards.ts", "extensions/guards.ts", "lib/lane-policy.ts", "extensions/lane-policy.ts", "lib/candidate-guard.ts", "lib/train-pr-authority.ts", "lib/train-publication.ts", "extensions/train-guard.ts", "lib/publisher.ts", "lib/publish-request.ts", "lib/publish-scan.ts", "lib/publish-guard.ts", "lib/secret-mask.ts", "extensions/publish.ts", "extensions/publish-guard.ts", "bin/pi-publish"];
 
 test("installed publication enforcement exact paths and symlinks require operator maintenance", async () => {
 	const p = livePaths(), f = fake({ ...ctx, name: "PISETUP" }); laneExtension(f.pi);
@@ -911,6 +962,224 @@ test("typed API writes are admitted by target repository for sessions unbound to
 	}
 	assert.match(assessPublication({ kind: "api", endpoint: "repos/%ZZ/Studio/issues", method: "POST" }, stranger)!, /invalid publication request/);
 	assert.equal(assessPublication({ kind: "gist-create", files: ["draft.md"], description: "about Cratis/Studio" }, stranger), undefined);
+});
+
+function trainPublicationFixture() {
+	const request = { kind: "pr-create", repo: "Cratis/Studio", head: "lane", title: "Delivery", body: "Safe" };
+	const sha = "a".repeat(40);
+	const target = policy.repositories[0];
+	target.coordinator = ctx.session;
+	const file = manifestPath({ HOME: home }, request.repo, request.head);
+	fakeGit.repository(repo).head = sha;
+	function manifest(head = sha) {
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, JSON.stringify({ v: 1, repo: request.repo, train: request.head, worktree: realpathSync(repo), head,
+			base: { ref: "origin/main", sha }, items: [], pr: null, state: "open", shippedHead: null, owner: "not-an-sdk-session" }));
+	}
+	const f = fake(ctx);
+	trainExtension(f.pi);
+	let registered: any, actor = ctx.session, legacy = 0, transport = 0, onAccess: (() => void) | undefined;
+	const extCtx = { ...f.extCtx, model: { id: ctx.session }, sessionManager: { getSessionId: () => actor } };
+	publishExtension({ registerTool: (def: any) => { registered = def; } } as any, {
+		candidate: async () => { legacy++; return {}; }, root: () => repo,
+		send: (input, context) => publish(input, { ...context, home }, {
+			env: {}, temporaryRoot: () => home,
+			io: { realpath: async () => "/trusted/gh", stat: async () => ({ size: 1, isFile: () => true }), access: async () => { onAccess?.(); } },
+			spawn: () => {
+				transport++;
+				const child = Object.assign(new EventEmitter(), { stdout: null, stderr: null, kill: () => true }) as PublisherChild;
+				queueMicrotask(() => (child as EventEmitter).emit("close", 0));
+				return child;
+			},
+		}),
+	});
+	return { request, target, manifest, legacy: () => legacy, sends: () => transport, onAccess: (fn: typeof onAccess) => { onAccess = fn; },
+		actor: (session: string) => { actor = session; f.extCtx.sessionManager.getSessionId = () => session; },
+		call: (input: unknown = request) => f.fire("tool_call", { toolName: "publish", input }),
+		exec: (input: unknown = request) => registered.execute("id", input, undefined, undefined, extCtx), fire: f.fire, pi: f.pi,
+	};
+}
+
+test("managed adapter requires SDK owner, pin and ordinary exact lane grant, without skipping the scanner", async () => {
+	const f = trainPublicationFixture();
+	grant("pr-create"); store();
+	assert.equal((await f.exec()).details.code, "published");
+	assert.equal(f.legacy(), 1);
+	f.target.trainDelivery = { candidate: "lane" }; store();
+	assert.equal((await f.exec()).details.detail, "train-candidate-unavailable");
+	f.manifest();
+	assert.equal(await f.call(), undefined);
+	assert.equal((await f.exec()).details.code, "published");
+	assert.equal(f.legacy(), 1);
+	assert.equal((await f.exec({ ...f.request, body: "/Users/alice/private-value" })).details.code, "scan-refused");
+	f.actor("another-sdk-session");
+	assert.equal((await f.call())?.block, true);
+	assert.equal((await f.exec()).details.detail, "train-owner-required");
+	f.actor(ctx.session);
+	f.target.grants = []; store();
+	setGuards(["lane-policy", "trains", "publish"], true);
+	assert.equal((await f.call())?.block, true);
+	assert.equal((await f.exec()).details.detail, "train-lane-required");
+	assert.equal(f.sends(), 2);
+	assert.equal((await f.exec({ kind: "issue-comment", repo: "Cratis/Studio", number: 39, body: "Safe" })).details.code, "published");
+	assert.equal(f.sends(), 3);
+});
+
+test("the registered SDK owner can push the exact candidate locally and use native publish", async () => {
+	const f = trainPublicationFixture();
+	laneExtension(f.pi);
+	f.target.trainDelivery = { candidate: "lane" };
+	grant("push"); grant("pr-create"); store(); f.manifest();
+	const command = "git push --no-follow-tags -u origin refs/heads/lane:refs/heads/lane";
+	const shell = { toolName: "bash", input: { command } };
+	assert.equal(await f.fire("tool_call", shell), undefined);
+	assert.equal(await f.fire("user_bash", { command, cwd: repo }), undefined);
+	assert.equal((await f.exec()).details.code, "published");
+	f.actor("another-sdk-session");
+	assert.ok((await f.fire("tool_call", shell))?.block);
+	assert.ok((await f.fire("user_bash", { command, cwd: repo }))?.result.exitCode);
+	assert.equal((await f.exec()).details.detail, "train-owner-required");
+	assert.equal(f.sends(), 1);
+});
+
+function accountHome(t: TestContext) {
+	t.mock.method(os, "userInfo", () => ({ homedir: home, username: "fixture", uid: 1, gid: 1, shell: null }));
+}
+
+const cliCreate = ["pr-create", "--repo", "Cratis/Studio", "--head", "lane", "--title", "Delivery", "--body", "Safe"];
+
+test("standalone publish cannot substitute an owner from the environment or hide account enrollment with HOME", async t => {
+	accountHome(t);
+	const f = trainPublicationFixture();
+	f.target.trainDelivery = { candidate: "lane" };
+	grant("pr-create"); store(); f.manifest();
+	const cliHome = join(home, "cli-home"); mkdirSync(cliHome); process.env.HOME = cliHome;
+	for (const [key, value] of Object.entries({ PI_TRAIN_DIR: join(cliHome, "store"), PI_SESSION_ID: ctx.session, PI_TRAIN_OWNER: ctx.session })) {
+		const old = process.env[key];
+		t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+		process.env[key] = value;
+	}
+	const blocked = { cwd: () => outside, send: async () => assert.fail("create must not reach the publisher") };
+	for (const argv of [cliCreate, ["api", "--endpoint", "api/v3/repos/Cratis/%53tudio/pulls", "--method", "POST"]]) {
+		const decision = await cliMain(argv, blocked);
+		assert.equal(decision.exitCode, 4);
+		assert.match(decision.text, /admission-denied.*train-owner-required/s);
+	}
+	assert.equal((await cliMain([...cliCreate, "--session", ctx.session], blocked)).exitCode, 2);
+	assert.equal((await cliMain(["api", "--endpoint", "graphql", "--method", "POST"], { ...blocked, cwd: () => repo })).exitCode, 4);
+
+	const sent: string[] = [];
+	const send: typeof publish = (value, context) => publish(value, { ...context, home }, {
+		env: {}, temporaryRoot: () => cliHome,
+		io: { realpath: async () => "/trusted/gh", stat: async () => ({ size: 1, isFile: () => true }), access: async () => {} },
+		spawn: (_file, args) => {
+			sent.push(`${args[0]} ${args[1]}`);
+			const child = Object.assign(new EventEmitter(), { stdout: null, stderr: null, kill: () => true }) as PublisherChild;
+			queueMicrotask(() => (child as EventEmitter).emit("close", 0));
+			return child;
+		},
+	});
+	const legacy = cliCreate.map(arg => arg === "Cratis/Studio" ? "other/project" : arg);
+	assert.equal((await cliMain(legacy, { cwd: () => outside, send })).exitCode, 0);
+	const metadata = ["pr-edit", "--repo", "Cratis/Studio", "--number", "42", "--add-assignee", "@me"];
+	assert.equal((await cliMain(metadata, { cwd: () => repo, send })).exitCode, 0);
+	assert.equal((await cliMain(legacy.map(arg => arg === "Safe" ? "/Users/alice/private-value" : arg), { cwd: () => outside, send })).exitCode, 3);
+	assert.deepEqual(sent, ["pr create", "pr edit"]);
+});
+
+test("standalone publish rechecks account enrollment at transport, after payload capture", async t => {
+	accountHome(t);
+	store();
+	const result = await cliMain(cliCreate, { cwd: () => repo, send: (value, context) => publish(value, { ...context, home }, {
+		env: {}, temporaryRoot: () => home,
+		io: { realpath: async () => "/trusted/gh", stat: async () => ({ size: 1, isFile: () => true }), access: async () => {
+			policy.repositories[0].trainDelivery = { candidate: "lane" }; store();
+		} },
+		spawn: () => assert.fail("enrollment changed before transport"),
+	}) });
+	assert.equal(result.exitCode, 4);
+	assert.match(result.text, /admission-denied.*train-owner-required/s);
+});
+
+for (const change of ["owner", "pin", "manifest", "candidate-advanced", "grant", "unenroll"] as const) {
+	test(`managed adapter rechecks ${change} at transport start, after an allowed early hook`, async () => {
+		const f = trainPublicationFixture();
+		f.target.trainDelivery = { candidate: "lane" }; grant("pr-create"); store(); f.manifest();
+		assert.equal(await f.call(), undefined);
+		f.onAccess(() => {
+			if (change === "manifest" || change === "candidate-advanced") {
+				const head = "b".repeat(40);
+				if (change === "candidate-advanced") fakeGit.repository(repo).head = head;
+				f.manifest(head);
+				return;
+			}
+			policy.revision++;
+			if (change === "owner") f.target.coordinator = "new-owner";
+			if (change === "pin") f.target.trainDelivery = { candidate: "next" };
+			if (change === "grant") f.target.grants = [];
+			if (change === "unenroll") delete f.target.trainDelivery;
+			store();
+		});
+		assert.equal((await f.exec()).details.code, "admission-denied");
+		assert.equal(f.sends(), 0);
+	});
+}
+
+test("managed adapter accepts the same exact approved operator grant for lane and off-train authority", async () => {
+	const f = trainPublicationFixture();
+	f.target.coordinator = "coordinator-session";
+	f.target.trainDelivery = { candidate: "next" };
+	grant("pr-create"); store();
+	assert.equal((await f.exec()).details.detail, "train-owner-required");
+	mint();
+	assert.equal(await f.call(), undefined);
+	assert.equal((await f.exec()).details.code, "published");
+	revokeExceptions();
+	assert.equal((await f.exec()).details.detail, "train-owner-required");
+	assert.equal(f.sends(), 1);
+});
+
+test("managed adapter routes raw creates, standalone CLI calls, REST and GraphQL away from Pi shells and deferred jobs", async () => {
+	const f = trainPublicationFixture();
+	f.target.trainDelivery = { candidate: "lane" }; grant("pr-create"); store(); f.manifest();
+	setGuards(["lane-policy", "trains", "publish"], true);
+	const raw = "gh -R Cratis/Studio pr create -Hlane";
+	const cli = "pi-publish pr-create --repo Cratis/Studio --head lane --title Delivery --body Safe";
+	const rest = "gh api /api/v3/repos/Cratis/Studio/pulls -F head=lane";
+	for (const [toolName, input] of [
+		["bash", { command: raw }], ["bash", { command: `sh -c '${raw}'` }],
+		["bash", { command: `pi-phase run --kind test -- ${cli}` }],
+		["bash", { command: `cd '${repo}' && gh pr create` }],
+		["bash", { command: "GH_REPO=Cratis/Studio gh pr create" }],
+		["bash", { command: rest }], ["bash", { command: "gh api graphql -f query=mutation" }],
+		["job_start", { cwd: outside, command: cli }], ["job_watch", { cwd: outside, check: raw }],
+		["job_subscribe", { cwd: outside, check: rest }],
+		["multi_tool_use.parallel", { tool_uses: [{ recipient_name: "functions.job_start", parameters: { cwd: outside, command: cli } }] }],
+	] as const) assert.equal((await f.fire("tool_call", { toolName, input }))?.block, true, JSON.stringify(input));
+	for (const command of [raw, cli, rest, "GH_REPO=Cratis/Studio gh pr create", `cd '${repo}' && gh pr create`, `env -i -C '${repo}' gh pr create`]) {
+		assert.equal((await f.fire("user_bash", { cwd: outside, command }))?.result.exitCode, 1, command);
+	}
+	for (const command of ["gh api repos/Cratis/Studio/pulls -X GET", "gh pr edit 3 --title OK", "gh issue comment 39 --body Safe", `echo '${raw}'`, "gh pr create -R Org/Other"]) {
+		assert.equal(await f.fire("user_bash", { cwd: outside, command }), undefined, command);
+	}
+	for (const endpoint of ["repos/Cratis/Studio/pulls", "/api/v3/repos/Cratis%2fStudio/pulls", "graphql"]) {
+		const request = { kind: "api", endpoint, method: "POST", body: "{}" };
+		assert.equal((await f.call(request))?.block, true);
+		assert.equal((await f.exec(request)).details.code, "admission-denied");
+	}
+	assert.equal(f.sends(), 0);
+	delete f.target.trainDelivery; store();
+	assert.equal(await f.fire("user_bash", { cwd: repo, command: raw }), undefined);
+});
+
+test("gh pr new is a create alias: enrolled shells deny it even with advisory guards off", async () => {
+	const f = trainPublicationFixture();
+	f.target.trainDelivery = { candidate: "lane" }; grant("pr-create"); store(); f.manifest();
+	setGuards(["lane-policy", "trains", "publish"], true);
+	for (const command of ["gh pr new -R Cratis/Studio --head lane --title T --body B", "gh -R Cratis/Studio pr new -Hlane"]) {
+		assert.equal((await f.fire("tool_call", { toolName: "bash", input: { command } }))?.block, true, command);
+	}
+	assert.equal(f.sends(), 0);
 });
 
 // #196: stateless, human-approved candidate exceptions (binding addendum 2).

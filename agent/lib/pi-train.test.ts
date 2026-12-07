@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, utimes } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import os, { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -12,6 +12,7 @@ import { loadManifest, manifestPath, repoKey, listManifests, saveManifest, withM
 import { copyBullets, extractBullets, renderNotes } from './train-notes.mjs';
 import { shipLabel } from './train-ship-pr.mjs';
 import { publish } from './publisher.ts';
+import { emptyPolicy, policyPath } from './lane-policy.ts';
 
 const BASE = 'a'.repeat(40), SHA = 'b'.repeat(40), MERGE = 'c'.repeat(40);
 const REPO = 'acme/widget', TRAIN = 'train/test';
@@ -27,6 +28,8 @@ type Fixture = Awaited<ReturnType<typeof setup>>;
 async function setup(t: any, init = true, repo = REPO) {
   const root = await mkdtemp(join(tmpdir(), 'pi-train-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  const accountHome = join(root, 'account');
+  t.mock.method(os, 'userInfo', () => ({ homedir: accountHome, username: 'fixture', uid: 1, gid: 1, shell: null }));
   const output: string[] = [], errors: string[] = [], calls: any[] = [];
   const state = { pr: prFixture() as any, runs: [runFixture()] as any[], branchExists: init, head: BASE,
     mergeHead: MERGE, fetched: SHA, ancestor: false, conflict: false, dirty: false, onBranch: TRAIN, defaultBranch: 'main',
@@ -149,7 +152,7 @@ async function setup(t: any, init = true, repo = REPO) {
     },
   };
   (ctx as any).publish = (request: unknown, context: unknown) => publish(request, context as any, adapters as any);
-  return { root, path, state, ctx, calls, output, errors, manifest,
+  return { root, accountHome, path, state, ctx, calls, output, errors, manifest,
     invoke: (...args: string[]) => main(args, ctx), read: () => loadManifest(path) };
 }
 
@@ -934,6 +937,46 @@ async function readyToShip(t: any, closed = false, seed = true) {
   if (!closed) { const invoke = f.invoke; f.invoke = (...args: string[]) => invoke(...(args[0] === 'ship' ? [...args, '--allow-unconfigured-gate'] : args)); }
   return f;
 }
+
+async function enrollShipRepo(f: Fixture) {
+  const policy = emptyPolicy();
+  policy.repositories.push({ common: join(f.root, '.git'), slug: REPO, coordinator: 'owner-session',
+    bindings: [], writers: [], grants: [], trainDelivery: { candidate: TRAIN } });
+  const file = policyPath(f.accountHome);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify(policy));
+}
+
+for (const state of ['open', 'shipped']) {
+  test(`standalone ship refuses ${state} enrolled trains before side effects, not dry-run or status`, async t => {
+    const f = await readyToShip(t);
+    if (state === 'shipped') assert.equal(await f.invoke('ship'), 0, f.errors.join('\n'));
+    await enrollShipRepo(f);
+    Object.assign(f.ctx.env, { PI_SESSION_ID: 'owner-session', PI_TRAIN_OWNER: 'owner-session' });
+    const before = await readFile(f.path, 'utf8'), raw = [...f.state.raw];
+    const calls = f.calls.length;
+    assert.equal(await f.invoke('ship', '--train', TRAIN), 1);
+    assert.match(f.errors.at(-1)!, /train-owner-required.*native publish/);
+    assert.deepEqual(f.calls.slice(calls).map(({ command, args }) => [command, ...args.slice(2)]), [['git', 'remote', 'get-url', 'origin']]);
+    assert.equal(await f.invoke('ship', '--dry-run', '--train', TRAIN), 0, f.errors.join('\n'));
+    assert.equal(await f.invoke('status', '--json'), 0, f.errors.join('\n'));
+    assert.deepEqual(f.state.raw, raw);
+    assert.equal(await readFile(f.path, 'utf8'), before);
+  });
+}
+
+test('standalone ship rechecks enrollment after its gate and before pushing', async t => {
+  const f = await readyToShip(t);
+  const run = f.ctx.run;
+  f.ctx.run = async (command, args) => {
+    if (command === 'git' && args[2] === 'ls-remote') await enrollShipRepo(f);
+    return run(command, args);
+  };
+  assert.equal(await f.invoke('ship'), 1);
+  assert.match(f.errors.at(-1)!, /train-owner-required/);
+  assert.equal(f.state.pushes, 0);
+  assert.equal(f.state.creates, 0);
+});
 
 test('ship fails closed without a Tier 1 component set, and the override is logged', async t => {
   const f = await readyToShip(t, true);

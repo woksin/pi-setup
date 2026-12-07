@@ -61,7 +61,7 @@ function skipPrefixes(words: Words): string[] {
 	}
 	return rest;
 }
-function executable(tokens: Words): Executable {
+export function executable(tokens: Words): Executable {
 	let words = tokens;
 	for (let depth = 0; depth < 8; depth++) {
 		words = skipPrefixes(words);
@@ -103,7 +103,7 @@ function ghWrite(words: Words): boolean {
 	if (["release", "gist"].includes(family)) return ["create", "edit"].includes(verb);
 	if (family === "alias") return ["set", "import"].includes(verb);
 	if (!["issue", "pr"].includes(family)) return false;
-	if (["create", "comment"].includes(verb)) return true;
+	if (["create", "new", "comment"].includes(verb)) return true;
 	return ["edit", "review", "close", "reopen", "merge"].includes(verb) && args.slice(2).some(textFlag);
 }
 function githubUrl(value: Word): boolean {

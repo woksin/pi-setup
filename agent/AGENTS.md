@@ -8,7 +8,7 @@ Goal: the shortest useful feedback loop. Spend time only on what changes the out
 - Make the change, run the narrowest check that proves it (one spec, the affected test project). Build/test phases go through `pi-phase run`. Iteration checks count as pre-push verification: before pushing, run only coverage still missing; a test run that builds the project replaces a separate build.
 - pi-phase skips an exact verified pass automatically; use `--rerun` only for an input it cannot see (local package feed, external state).
 - A targeted local integration test is fine when it answers the question cheaply. Whole-solution, matrix and multi-OS runs belong to CI.
-- Push the first coherent revision, open the PR, wait on CI with `job_start`/`job_watch` on an immutable run ID or SHA, merge when the expected checks succeeded on that exact head (no checks is not green: a repo without CI merges on the named local check, stated in the PR). Never poll. Diagnose a CI failure before pushing a fix or re-running; cancel your own superseded branch runs.
+- Deliver the first coherent revision. In a train-managed repo, a lane delivers branch, exact SHA, gate evidence and release-note bullets to the repo delivery owner; it does not open an item PR. Only the owner publishes the assembled train. This applies after model fallback, resume and compaction; a missing owner or candidate is a handoff problem, not permission to publish. Otherwise use the repo's ordinary publishing path. Wait on CI with `job_start`/`job_watch` on an immutable run ID or SHA; merge when the expected checks succeed on that exact head (no checks is not green: a repo without CI merges on the named local check, stated in the PR). Never poll. Diagnose a CI failure before pushing a fix or re-running; cancel your own superseded branch runs.
 - Under sustained queue pressure (local or CI), defer redundant checks, not the first discriminating one; reduce concurrent sessions rather than raising priority.
 - Diagnose before retrying. Stop and report when a check fails repeatedly without new evidence.
 
@@ -58,7 +58,7 @@ Decide technical questions yourself. Ask the user (`user_questions`, then end th
 ## Git, GitHub and shipping
 
 - Never rewrite history: no amend, squash, rebase or force-push. Merge commits only (`gh pr merge <n> --merge`); no admin bypass or auto-merge.
-- Ship by default in Cratis/opt-in repositories: push, PR, merge on green CI. Agents never merge majors or breaking public API changes; leave them for `{{GITHUB_USER}}`.
+- Ship by default in Cratis/opt-in repositories through the repo's delivery owner and release train when train delivery applies. Do not treat this rule as authorization for a lane or subagent to publish an item PR. Agents never merge majors or breaking public API changes; leave them for `{{GITHUB_USER}}`.
 - PR body is release notes; exactly one label: `major`/`minor`/`patch`/`no-release`. Assign `{{GITHUB_USER}}`. Bare issue references, no auto-close keywords. One open PR per change; do not open competing PRs.
 - Cratis work is issue-backed: claim with `issue_work`; check activity before design, push and merge. Issues are append-only: never edit titles, bodies or comments.
 - All GitHub text goes through `publish`/`pi-publish`; rewrite refused text, never evade the scanner.

@@ -11,7 +11,7 @@ import type { PublicationContext, PublicationScan } from "./publish-scan.ts";
 import { InvalidRequest, MAX_REQUEST_BYTES, MAX_STRING_BYTES, toGhPlan, validateAppendOnly, validateRequest } from "./publish-request.ts";
 import type { GhCommand, GhPlan, PayloadSource, PayloadSlot, PublishRequest } from "./publish-request.ts";
 
-export type PublishCode = "published" | "scan-clean" | "invalid-request" | "unsupported-platform" | "payload-unreadable" | "payload-too-large" | "payload-not-utf8" | "scan-refused" | "gh-unavailable" | "gh-failed" | "gh-timeout" | "cancelled" | "gh-output-limit" | "cleanup-failed" | "payload-not-found" | "payload-symlink" | "payload-not-file" | "payload-permission" | "host-unauthenticated";
+export type PublishCode = "published" | "scan-clean" | "admission-denied" | "invalid-request" | "unsupported-platform" | "payload-unreadable" | "payload-too-large" | "payload-not-utf8" | "scan-refused" | "gh-unavailable" | "gh-failed" | "gh-timeout" | "cancelled" | "gh-output-limit" | "cleanup-failed" | "payload-not-found" | "payload-symlink" | "payload-not-file" | "payload-permission" | "host-unauthenticated";
 export interface PublishResult { code: PublishCode; text: string; isError: boolean; detail?: string; diagnostics?: { source: string; count: number; findings: PublicationScan["findings"] } }
 interface FileStat { size: number; isFile(): boolean }
 export interface CaptureHandle {
@@ -44,7 +44,11 @@ export interface PublisherAdapters {
 	temporaryRoot?: () => string;
 	env?: NodeJS.ProcessEnv;
 }
-export interface PublisherContext { home?: string; repoRoot?: string; cwd?: string; signal?: AbortSignal }
+export interface PublisherContext {
+	home?: string; repoRoot?: string; cwd?: string; signal?: AbortSignal;
+	/** Optional in-process admission recheck at transport start, never taken from the request. */
+	beforeSend?: () => Promise<string | undefined>;
+}
 interface Runtime {
 	io: PublisherIO; spawn: NonNullable<PublisherAdapters["spawn"]>; clock: NonNullable<PublisherAdapters["clock"]>;
 	platform: NodeJS.Platform; temporaryRoot: () => string; env: NodeJS.ProcessEnv;
@@ -346,7 +350,7 @@ function textCapture(limit: number) {
 		take() { const captured = text + decoder.decode(); text = ""; return captured; },
 	};
 }
-interface ChildOptions { reflect?: string[]; expect?: readonly string[]; advisoryEndpoint?: boolean; stdout?: "capture" | "capture-on-exit-failure" }
+interface ChildOptions { reflect?: string[]; expect?: readonly string[]; advisoryEndpoint?: boolean; stdout?: "capture" | "capture-on-exit-failure"; recheck?: boolean }
 class GhExitFailure extends Failure {
 	readonly stdout: string;
 	readonly reported: GhExit;
@@ -395,6 +399,10 @@ async function runGh(argv: () => string[], env: NodeJS.ProcessEnv, run: Runtime,
 	return spawnGh(await ghExecutable(run), argv, env, run, options);
 }
 async function spawnGh(executable: string, argv: () => string[], env: NodeJS.ProcessEnv, run: Runtime, options: ChildOptions): Promise<string | undefined> {
+	if (options.recheck && run.context.beforeSend) {
+		const reason = await run.context.beforeSend();
+		if (reason) throw new Failure("admission-denied", undefined, reason);
+	}
 	cancelled(run.context.signal);
 	const args = argv();
 	try {
@@ -464,7 +472,7 @@ async function send(plan: GhPlan, state: SendState, run: Runtime, request: Publi
 		const { argv, expect, postsCloseComment } = command;
 		if (postsCloseComment) state.closeComment = "uncertain";
 		const args = () => argv.map(arg => typeof arg === "string" ? arg : materialize(arg, state));
-		const options = { reflect, expect, advisoryEndpoint };
+		const options = { reflect, expect, advisoryEndpoint, recheck: command === plan };
 		const { output, warning } = command === plan && request.kind === "pr-create"
 			? await sendPrCreate(args, request, env, run, options)
 			: { output: await runGh(args, env, run, options), warning: undefined };

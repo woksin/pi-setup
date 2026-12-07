@@ -3,6 +3,8 @@ import { shellGuard } from '../lib/shell-invocations.ts';
 import { isGuardOff } from '../lib/guards.ts';
 import { trainPushDecision } from '../lib/train-guard.ts';
 import { prCreateDecision, publicationDecision } from '../lib/candidate-guard.ts';
+import { managedPublication, managedShellPublication, managedTrainNotice } from '../lib/train-publication.ts';
+import { validateRequest } from '../lib/publish-request.ts';
 import { isOrchestrated, orchLog } from '../lib/orchestration.ts';
 
 async function pushDecision(command: string, executionCwd: string) {
@@ -28,12 +30,30 @@ async function typedCandidate(input: unknown, ctx: ExtensionContext) {
   if (result.block) return { block: true as const, reason: result.block };
 }
 
+async function strictShell(command: string, ctx: ExtensionContext, cwd: string) {
+  const verdict = await managedShellPublication(command, { cwd, session: ctx.sessionManager?.getSessionId?.() ?? '' });
+  if (verdict.kind === 'deny') return managedTrainNotice(verdict.reason);
+}
+
+async function typedCall(input: unknown, ctx: ExtensionContext) {
+  let request;
+  try { request = validateRequest(input); } catch { return isGuardOff('trains') ? undefined : typedCandidate(input, ctx); }
+  const managed = await managedPublication(request, { cwd: ctx.cwd, session: ctx.sessionManager?.getSessionId?.() ?? '' });
+  if (managed.kind === 'deny') return { block: true as const, reason: managedTrainNotice(managed.reason) };
+  if (managed.kind === 'not-managed' && !isGuardOff('trains')) return typedCandidate(input, ctx);
+}
+
 async function callHandler(event: { toolName: string; input: unknown }, ctx: ExtensionContext, executionCwd: string) {
-  if (isGuardOff('trains')) return;
-  if (event.toolName === 'publish') return typedCandidate(event.input, ctx);
+  if (event.toolName === 'publish') return typedCall(event.input, ctx);
   if (event.toolName !== 'bash') return;
-  const command = (event.input as { command?: unknown }).command;
+  const command = (event.input as { command?: unknown })?.command;
   if (typeof command !== 'string') return;
+  const strict = await strictShell(command, ctx, executionCwd);
+  if (strict) return { block: true as const, reason: strict };
+  if (!isGuardOff('trains')) return legacyShell(command, ctx, executionCwd);
+}
+
+async function legacyShell(command: string, ctx: ExtensionContext, executionCwd: string) {
   if (command.includes('push')) {
     const blocked = await pushDecision(command, executionCwd);
     if (blocked) return blocked;
@@ -44,5 +64,9 @@ async function callHandler(event: { toolName: string; input: unknown }, ctx: Ext
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.on('tool_call', shellGuard(callHandler, () => !isGuardOff('trains')));
+  pi.on('tool_call', shellGuard(callHandler));
+  pi.on('user_bash', async (event, ctx) => {
+    const reason = await strictShell(event.command, ctx, event.cwd);
+    if (reason) return { result: { output: reason, exitCode: 1, cancelled: false, truncated: false } };
+  });
 }
