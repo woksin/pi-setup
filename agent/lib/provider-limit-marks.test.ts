@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
 	LockTimeoutError, blockingMark, clearForSelection, clearOnSuccess, clearProvider, interpret, limitScope, liveMarks, markKeyFor, merge, readMarks, updateMarks, withMarksLock,
-	type Classify, type RawMarks,
+	type Classify, type MarkEntry, type RawMarks,
 } from "./provider-limit-marks.ts";
 
 const NOW = 1_000_000;
@@ -52,6 +52,27 @@ test("blockingMark: account mark blocks every model of the provider; model mark 
 	assert.equal(blockingMark(both, "anthropic/o", NOW, classify)?.key, "anthropic/o");
 	assert.equal(blockingMark({ "anthropic/s": live({ until: NOW - 1 }) }, "anthropic/s", NOW, classify), undefined); // expired
 	assert.equal(blockingMark({ junk: null as never }, "x/y", NOW, classify), undefined);
+});
+
+test("marks expire at their duration cap even when the stored reset is still in the future", () => {
+	const ref = "anthropic/s";
+	const raw: RawMarks = { [ref]: live({ since: NOW, until: NOW + 100 * HOUR }) };
+	const expired = NOW + 3 * HOUR + 1;
+	assert.equal(blockingMark(raw, ref, NOW + HOUR, classify)?.until, NOW + 3 * HOUR);
+	assert.equal(blockingMark(raw, ref, expired, classify), undefined);
+	assert.equal(blockingMark(raw, ref, NOW + 4 * HOUR, classify, 10 * HOUR)?.until, NOW + 10 * HOUR);
+	assert.deepEqual(liveMarks(raw, NOW + HOUR), raw); // keep the raw values while live
+	assert.deepEqual(liveMarks(raw, expired), {});
+	const fresh = { since: expired, until: expired + HOUR };
+	assert.deepEqual(merge(raw, ref, fresh, expired), { [ref]: fresh });
+});
+
+test("legacy marks without a usable since retain their stored expiry", () => {
+	const ref = "anthropic/s";
+	const until = NOW + 100 * HOUR;
+	for (const entry of [{ until } as MarkEntry, { until, since: 0 }, { until, since: -1 }]) {
+		assert.equal(blockingMark({ [ref]: entry }, ref, NOW + 50 * HOUR, classify)?.until, until);
+	}
 });
 
 test("blockingMark: legacy provider-wide entry blocks only its model when narrowed, whole provider otherwise", () => {

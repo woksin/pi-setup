@@ -4,7 +4,7 @@
  * When an assistant turn ends with a limit error from provider X (patterns in the config),
  * the extension:
  *   1. records "X limited until T" in a shared state file (reset time parsed from the error
- *      text or the 429 response headers, otherwise `defaultLimitMinutes`);
+ *      text or the 429 response headers, otherwise `defaultLimitMinutes`; capped at `maxLimitMinutes`);
  *   2. switches this session to the mapped equivalent model on the other provider, keeping
  *      the thinking level (pi clamps it to the target's capabilities);
  *   3. omits the failed attempt from model context and requests one continuation — either
@@ -50,6 +50,8 @@ interface FallbackConfig {
 	enabled?: boolean;
 	/** Used when neither the error text nor the response headers carry a reset time. */
 	defaultLimitMinutes?: number;
+	/** Maximum lifetime of a limit mark from when it was written (default 180). */
+	maxLimitMinutes?: number;
 	maxFallbacksPerPrompt?: number;
 	/** Auto uses session handoff budget and the target model's input allowance; a number overrides it (0 disables). */
 	maxContextTokensForFallback?: number | "auto";
@@ -176,6 +178,25 @@ function pinsPath(): string {
 	return process.env.PI_PROVIDER_PINS || join(dirname(configPath()), "provider-pins.json");
 }
 
+function profilesDir(): string {
+	return join(dirname(configPath()), "profiles");
+}
+
+/** The active profile's provider allowlist, if configured. Read fresh on each check. */
+export function profileAllowlist(dir: string): { profile: string; providers: string[] } | undefined {
+	let profile: string;
+	try {
+		profile = readFileSync(join(dir, "ACTIVE"), "utf8").trim();
+	} catch {
+		return undefined;
+	}
+	if (!profile) return undefined;
+	const uses = readJson<{ uses?: unknown }>(join(dir, profile, "profile.json"))?.uses;
+	if (!Array.isArray(uses) || !uses.length) return undefined;
+	if (!uses.every(provider => typeof provider === "string" && provider.trim().length > 0)) return undefined;
+	return { profile, providers: uses };
+}
+
 function loadConfig(): FallbackConfig | undefined {
 	const config = readJson<FallbackConfig>(configPath());
 	if (!config || config.enabled === false) return undefined;
@@ -187,7 +208,7 @@ const classify: Classify = (provider, text) => limitScope(loadConfig() ?? {}, pr
 
 /** Merge one limit mark (key = provider for account-wide, provider/id for a model) under the shared-state lock. */
 function markLimited(key: string, entry: MarkEntry): void {
-	updateMarks(statePath(), (raw) => merge(raw, key, entry, Date.now()), { additive: true });
+	updateMarks(statePath(), (raw) => merge(raw, key, entry, Date.now(), markCapMs(loadConfig())), { additive: true });
 }
 
 function restorePath(): string {
@@ -213,7 +234,7 @@ function clearLimits(provider: string | undefined, broadcast: boolean): void {
 
 /** When the live mark blocking `ref` (its provider's account mark or its own model mark) expires. */
 function limitedUntil(ref: string): number | undefined {
-	return blockingMark(readMarks(statePath()), ref, Date.now(), classify)?.until;
+	return blockingMark(readMarks(statePath()), ref, Date.now(), classify, markCapMs(loadConfig()))?.until;
 }
 
 function isLimited(ref: string): boolean {
@@ -252,19 +273,20 @@ export function equivalentOf(config: FallbackConfig, ref: string): string | unde
 
 /**
  * Where to go from `current`. A chain (keyed by `origin`, the model this extension moved away from, else `current`)
- * yields its first entry that is not `current` and whose provider is not limited; otherwise the pair equivalent of
- * `current`, if its provider is not limited. `blocked` lists configured candidates skipped because they are limited.
+ * yields its first entry that is not `current` and is allowed and unmarked; otherwise use the pair equivalent of
+ * `current`, if allowed and unmarked. `allowed` restricts target providers; `blocked` lists allowed candidates skipped because of limits.
  */
 export function selectFallback(
 	config: FallbackConfig,
 	current: string,
 	origin: string | undefined,
 	isLimited: (ref: string) => boolean,
-	pin?: string,
+	allowed?: string | readonly string[],
 ): { target?: string; blocked: string[]; chain: boolean } {
 	const chain = (origin && config.chains?.[origin]) || config.chains?.[current];
 	const configured = chain?.length ? chain.filter((ref) => ref !== current) : [equivalentOf(config, current)].filter((ref): ref is string => !!ref);
-	const candidates = pin ? configured.filter((ref) => splitRef(ref).provider === pin) : configured;
+	const providers = typeof allowed === "string" ? (allowed ? [allowed] : undefined) : allowed;
+	const candidates = providers ? configured.filter((ref) => providers.includes(splitRef(ref).provider)) : configured;
 	const blocked: string[] = [];
 	for (const ref of candidates) {
 		if (!isLimited(ref)) return { target: ref, blocked, chain: !!chain?.length };
@@ -325,6 +347,7 @@ type BudgetConfig = { main?: { handoff?: number }; subagent?: { handoff?: number
 type TargetContext = { provider: string; id: string; contextWindow?: number; maxTokens?: number };
 const kTokens = (n: number) => `${Math.round(n / 1000)}k`;
 const positive = (n: number | undefined, fallback: number) => typeof n === "number" && Number.isFinite(n) && n > 0 ? n : fallback;
+const markCapMs = (config: FallbackConfig | undefined) => positive(config?.maxLimitMinutes, 180) * 60_000;
 
 export function fallbackContextLimit(config: Pick<FallbackConfig, "maxContextTokensForFallback" | "fallbackContextRatio">, main: boolean, target?: TargetContext, handoff = main ? 400_000 : 200_000): number {
 	if (typeof config.maxContextTokensForFallback === "number") return config.maxContextTokensForFallback;
@@ -462,8 +485,14 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 	let manualRef: string | undefined;
 	/** This session and its spawners, nearest first (for `providerPins`); set at session_start. */
 	let lineage: string[] = [];
-	/** Own lineage first; a subagent also inherits the pin of the main session hosting it. */
-	const pinFor = (config: FallbackConfig) => pinnedProvider(config, isMain ? lineage : [...lineage, ...processMainLineage()]);
+	/** Own lineage first; a subagent also inherits the pin of the main session hosting it. Pins override profiles. */
+	function allowedFor(config: FallbackConfig): { providers: string[]; why: string } | undefined {
+		const pin = pinnedProvider(config, isMain ? lineage : [...lineage, ...processMainLineage()]);
+		if (pin) return { providers: [pin], why: `this session is pinned to ${pin} (providerPins)` };
+		const profile = profileAllowlist(profilesDir());
+		if (profile) return { providers: profile.providers, why: `this session has no eligible fallback because the active profile ${profile.profile} allows only ${profile.providers.join(", ")}` };
+		return undefined;
+	}
 	let selectionGen = 0;
 	const SUPERSEDED = "superseded by your manual model selection";
 	/** Start time and selection generation of the request in flight (set at turn_start, consumed at turn_end). */
@@ -752,9 +781,9 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 			forgetOriginal(ctx);
 		}
 		if (!originalRef || originalRef === current) return false;
-		const pin = pinFor(config);
-		if (pin && splitRef(originalRef).provider !== pin) {
-			// A pinned session never goes back to another provider, even one it started on.
+		const allowed = allowedFor(config);
+		if (allowed && !allowed.providers.includes(splitRef(originalRef).provider)) {
+			// A restricted session never goes back to a disallowed provider, even one it started on.
 			forgetOriginal(ctx);
 			return false;
 		}
@@ -794,8 +823,8 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 		const currentProvider = splitRef(current).provider;
 		const until = limitedUntil(current);
 		if (until === undefined) return;
-		const { target } = selectFallback(config, current, originalRef, isLimited, pinFor(config));
-		if (!target) return; // no equivalent, every candidate limited, or pinned: nothing to gain
+		const { target } = selectFallback(config, current, originalRef, isLimited, allowedFor(config)?.providers);
+		if (!target) return; // no equivalent, or every candidate limited or disallowed: nothing to gain
 		const veto = contextVeto(ctx, config, target);
 		if (veto) {
 			notify(ctx, `provider-fallback: ${currentProvider} is limited (${formatUntil(until)} left); ${veto}.`, "warning");
@@ -965,7 +994,7 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 		}
 	}
 
-	/** Absolute expiry of a new mark: unavailable uses the short mark, a limit the reset in the error text, then the response headers, then the default. */
+	/** Capped expiry of a new mark: unavailable uses the short mark, a limit the reset in the error text, then the response headers, then the default. */
 	function limitExpiry(config: FallbackConfig, kind: "limit" | "unavailable", message: { provider: string; errorMessage?: string }, now: number): number {
 		const headers =
 			lastLimitHeaders && now - lastLimitHeaders.at < HEADER_MAX_AGE_MS && lastLimitHeaders.provider === message.provider
@@ -973,7 +1002,7 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 				: undefined;
 		lastLimitHeaders = undefined;
 		const fallback = kind === "unavailable" ? now + (config.unavailableMinutes ?? 10) * 60_000 : (resetFromText(message.errorMessage ?? "", now) ?? headers ?? now + (config.defaultLimitMinutes ?? 60) * 60_000);
-		return Math.max(now + MIN_LIMIT_MS, fallback);
+		return Math.min(Math.max(now + MIN_LIMIT_MS, fallback), now + markCapMs(config));
 	}
 
 	pi.on("turn_end", async (event, ctx) => {
@@ -1005,11 +1034,11 @@ export default function (pi: ExtensionAPI, watchDirectory: DirectoryWatch = watc
 			return fallbackNote(text, from, event.entries);
 		};
 
-		const pin = pinFor(config);
-		const selection = selectFallback(config, from, originalRef, isLimited, pin);
+		const allowed = allowedFor(config);
+		const selection = selectFallback(config, from, originalRef, isLimited, allowed?.providers);
 		const target = selection.target;
-		if (!target && !selection.blocked.length && pin) {
-			return note(`provider-fallback: ${from} ${what} (${formatUntil(until)}); this session is pinned to ${pin} (providerPins), so it waits for the limit to clear instead of switching provider.`, "warning");
+		if (!target && !selection.blocked.length && allowed) {
+			return note(`provider-fallback: ${from} ${what} (${formatUntil(until)}); ${allowed.why}, so it waits for the limit to clear instead of switching provider.`, "warning");
 		}
 		if (!target && !selection.blocked.length) return note(`provider-fallback: ${from} ${what} and has no configured equivalent.`, "error");
 		if (!target && selection.chain) {

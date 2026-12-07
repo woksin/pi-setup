@@ -206,11 +206,29 @@ class LeanProfile(unittest.TestCase):
         self.assertLess(main["soft"], main["handoff"])
         self.assertLess(main["handoff"], main["hard"])
         fallback = json.loads((ROOT / "agent/provider-fallback.json").read_text())
-        self.assertNotIn("kimi", json.dumps(fallback))
         pairs = fallback["pairs"]
         self.assertTrue(pairs)
         for source, target in pairs:
+            self.assertNotIn("kimi", source)
+            self.assertNotIn("kimi", target)
             self.assertTrue(source.startswith("anthropic/") and target.startswith("openai-codex/"), (source, target))
+
+        chains = fallback["chains"]
+        for targets in chains.values():
+            self.assertFalse(any(target.startswith("kimi-coding/") for target in targets), targets)
+        ordered_targets = ["anthropic/claude-sonnet-5-5", "openai-codex/gpt-6.2-sol"]
+        for model in ("kimi-coding/k3-256k", "kimi-coding/kimi-for-coding"):
+            self.assertEqual(chains.get(model), ordered_targets, model)
+        kimi_models = set()
+        for path in sorted((ROOT / "agent/profiles").glob("*/agents/*.md")):
+            header = FRONTMATTER.match(path.read_text(encoding="utf-8"))
+            self.assertIsNotNone(header, path)
+            kimi_models.update(re.findall(r"^model:[ \t]*['\"]?(kimi-coding/[\w.-]+)", header[0], re.MULTILINE))
+        for model in sorted(kimi_models):
+            targets = chains.get(model)
+            self.assertTrue(targets, model)
+            self.assertTrue(all(target.startswith(("anthropic/", "openai-codex/")) for target in targets), (model, targets))
+        self.assertIn("kimi-coding", fallback["limitPatterns"])
 
 
 if __name__ == "__main__":

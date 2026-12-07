@@ -14,6 +14,13 @@
     "openai-codex": [
       "ChatGPT usage limit",
       "usage limit has been reached"
+    ],
+    "kimi-coding": [
+      "rate_limit",
+      "\\b429\\b",
+      "exceeded_current_quota",
+      "usage limit",
+      "quota"
     ]
   },
   "pairs": [
@@ -56,5 +63,8 @@
   ],
   "unavailableMinutes": 10,
   "unavailablePatterns": {},
-  "chains": {}
+  "chains": {
+    "kimi-coding/k3-256k": ["anthropic/claude-sonnet-5-5", "openai-codex/gpt-6.2-sol"],
+    "kimi-coding/kimi-for-coding": ["anthropic/claude-sonnet-5-5", "openai-codex/gpt-6.2-sol"]
+  }
 }

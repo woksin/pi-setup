@@ -46,4 +46,4 @@ Delegate by agent type; each type pins its model and thinking level. Never pass 
 - Delegate searches needing more than about three grep/find/read calls to `Explore` (it can also answer "where/how is X implemented": ask for file:line and a short answer, spot-check what you rely on), log extraction to `grunt`, and multi-source research to `scout`.
 - Never poll. Use `job_start` or `job_watch` for long waits and end the turn; completion wakes the session. Never call `get_subagent_result` with `wait: true`.
 - Start a fresh session from a `.ai-work/` handoff around 600k context tokens (hard ceiling 800k).
-- Provider fallback stays disabled. If OpenAI is unavailable or a guard blocks an action, report it rather than switching provider or bypassing the guard. MCP state changes still require approval.
+- Provider fallback is restricted to OpenAI (`openai-codex`) by this profile. If OpenAI is unavailable and no same-provider fallback is eligible, report it rather than switching provider. Never bypass a guard; MCP state changes still require approval.
