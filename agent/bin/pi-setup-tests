@@ -65,6 +65,12 @@ cd "$fakeagent"
 files=()
 for t in "${tests[@]}"; do files+=("lib/$(basename "$t")"); done
 echo "pi-setup-tests: ${#files[@]} suites from $agent"
-env HOME="$overlay/home" PI_CODING_AGENT_DIR="$fakeagent" \
+# Run with the same ambient environment as CI: a lane or orchestrated session exports identity, guard and
+# config overrides (PI_ORCH_ID, PI_GUARDS_*, CRATIS_HOOKS_ALLOW_*, ...) that change guard verdicts in the suites.
+ambient=()
+while IFS= read -r name; do
+	case "$name" in PI_*|CRATIS_*) ambient+=(-u "$name") ;; esac
+done < <(compgen -e)
+env ${ambient[@]+"${ambient[@]}"} HOME="$overlay/home" PI_CODING_AGENT_DIR="$fakeagent" \
 	node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning \
 	--test --test-reporter=spec "${files[@]}"
