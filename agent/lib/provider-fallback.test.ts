@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeF
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ORIGINAL_ENTRY, restoreManualPin, restoreOriginal, type OriginalEntryData } from "./provider-fallback-state.ts";
-import fallbackExtension, { DEFAULT_MAX_CONTEXT_TOKENS_FOR_FALLBACK, fallbackContextLimit, classifyError, equivalentOf, fallbackContextVeto, pinnedProvider, selectFallback, sessionLineage, setProcessMainLineage } from "../extensions/provider-fallback.ts";
+import fallbackExtension, { DEFAULT_MAX_CONTEXT_TOKENS_FOR_FALLBACK, fallbackContextLimit, classifyError, equivalentOf, fallbackContextVeto, pinnedProvider, profileAllowlist, selectFallback, sessionLineage, setProcessMainLineage } from "../extensions/provider-fallback.ts";
 import { tempDir } from "./test-tmp.ts";
 
 const CONFIG = {
@@ -155,7 +155,7 @@ function session(opts: { hasUI?: boolean; tokens?: number; model?: typeof A; tar
 		entries: [{ type: "message", id: "m0" }],
 		messageEntryId: "m1",
 	}, ctx);
-	return { fire, notices, switched, prompts, ctx, widgets, appended, gates, messages, sent,
+	return { fire, notices, switched, prompts, ctx, widgets, appended, gates, messages, sent, handlers,
 		project: () => handlers.context({ messages }, ctx),
 		select: (model: { provider: string; id: string }, source = "set") => { ctx.model = model; return handlers.model_select({ source, model }, ctx); },
 		restore: (args = "") => commands["provider-restore"].handler(args, ctx),
@@ -205,6 +205,22 @@ test("limit expiry resumes once and a fresh limit episode can resume again", asy
 	await poll();
 	await poll();
 	assert.equal(s.prompts.length, 2);
+});
+
+test("a capped legacy reset expires on the stall poll and the next 429 falls back again", async t => {
+	const poll = recoveryClock(t);
+	const s = session({ hasUI: true });
+	await s.fire("429");
+	assert.deepEqual(s.switched, [B]);
+	const before = { since: Date.now() - 181 * 60_000, until: Date.now() + 4 * 86_400_000 };
+	writeFileSync(stateFile, JSON.stringify({ "anthropic/a": before }));
+	await poll();
+	assert.deepEqual(s.switched, [B, A]);
+	await s.fire("429");
+	const mark = marks()["anthropic/a"];
+	assert.equal(mark.since, Date.now());
+	assert.ok(mark.until < before.until);
+	assert.deepEqual(s.switched, [B, A, B]);
 });
 
 test("busy sessions neither restore nor resume; recovery waits for idle", async t => {
@@ -400,6 +416,31 @@ test("turn_end: reset time in the error text sets the mark; unavailable uses a s
 	const u = session();
 	await u.fire("overloaded_error");
 	assert.match(u.notices[0][0], /anthropic\/a is unavailable \(~10 min\); continuing on openai\/b/);
+});
+
+for (const { error, maxLimitMinutes, minutes } of [
+	{ error: "usage limit reached, try again in ~8591 min", maxLimitMinutes: undefined, minutes: 180 },
+	{ error: "usage limit reached, try again in 2 hours", maxLimitMinutes: 30, minutes: 30 },
+	{ error: "usage limit reached, retry after 10s", maxLimitMinutes: 0.5, minutes: 0.5 },
+]) {
+	test(`turn_end: caps the reset from error text at ${minutes} minutes`, async () => {
+		writeConfig({ ...CONFIG, maxLimitMinutes });
+		const s = session();
+		await s.fire(error);
+		const { since, until } = marks().anthropic;
+		assert.equal(until - since, minutes * 60_000);
+	});
+}
+
+test("turn_end: caps a 429 response reset header days away", async () => {
+	const s = session();
+	await s.handlers.after_provider_response({
+		status: 429,
+		headers: { "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 4 * 86_400) },
+	}, s.ctx);
+	await s.fire("429");
+	const { since, until } = marks()["anthropic/a"];
+	assert.equal(until - since, 180 * 60_000);
 });
 
 test("turn_end: non-limit errors, non-error turns and non-assistant messages are left to pi", async () => {
@@ -762,6 +803,92 @@ test("pinned session: a limit records the mark but never switches provider; it w
 	writeFileSync(stateFile, JSON.stringify({ "anthropic/a": { until: hour(), since: 0 } }));
 	await s.boundary("before_agent_start"); // no pre-emptive move either
 	assert.equal(s.switched.length, 0);
+});
+
+function writeActiveProfile(contents?: string): string {
+	const profiles = join(dir, "profiles");
+	mkdirSync(join(profiles, "solo"), { recursive: true });
+	writeFileSync(join(profiles, "ACTIVE"), "solo\n");
+	if (contents !== undefined) writeFileSync(join(profiles, "solo", "profile.json"), contents);
+	return profiles;
+}
+
+const ANTHROPIC_ONLY = JSON.stringify({ uses: ["anthropic"] });
+
+test("a single-provider profile records the limit and waits instead of falling back across providers", async () => {
+	writeActiveProfile(ANTHROPIC_ONLY);
+	const s = session();
+	await s.fire("429");
+	assert.ok(marks()["anthropic/a"]);
+	assert.deepEqual(s.switched, []);
+	const [text, level] = s.notices.at(-1)!;
+	assert.equal(level, "warning");
+	assert.match(text, /profile solo allows only anthropic/);
+});
+
+test("a single-provider profile does not preempt across providers on an existing mark", async () => {
+	writeActiveProfile(ANTHROPIC_ONLY);
+	writeFileSync(stateFile, JSON.stringify({ "anthropic/a": { until: hour(), since: 0 } }));
+	const s = session();
+	await s.boundary("before_agent_start");
+	await s.boundary("turn_start");
+	assert.deepEqual(s.switched, []);
+});
+
+test("a newly disallowed original is forgotten rather than restored", async () => {
+	const s = session();
+	await s.fire("429");
+	assert.deepEqual(s.switched, [B]);
+	writeActiveProfile(JSON.stringify({ uses: ["openai"] }));
+	writeFileSync(stateFile, "{}");
+	await s.boundary("before_agent_start");
+	assert.deepEqual(s.switched, [B]);
+	writeActiveProfile(JSON.stringify({ uses: ["anthropic", "openai"] }));
+	await s.boundary("before_agent_start");
+	assert.deepEqual(s.switched, [B]);
+});
+
+for (const [profile, contents] of [
+	["both providers allowed", '{"uses":["anthropic","openai"]}'],
+	["no active profile", undefined],
+	["missing profile.json", null],
+	["malformed profile.json", "{"],
+	["invalid uses", '{"uses":["anthropic",9]}'],
+] as const) {
+	test(`fallback can switch to its equivalent with ${profile}`, async () => {
+		if (contents !== undefined) writeActiveProfile(contents ?? undefined);
+		const s = session();
+		await s.fire("429");
+		assert.deepEqual(s.switched, [B]);
+	});
+}
+
+test("a provider pin takes precedence over the active profile", async () => {
+	writeActiveProfile(ANTHROPIC_ONLY);
+	const s = pinnedSession("openai");
+	await s.boundary("session_start");
+	await s.fire("429");
+	assert.deepEqual(s.switched, [B]);
+});
+
+test("a single-provider profile can fall back to a model on the same provider", async () => {
+	writeActiveProfile(ANTHROPIC_ONLY);
+	writeConfig({ ...CONFIG, chains: { "anthropic/a": ["openai/b", "anthropic/c"] } });
+	const s = session();
+	await s.fire("429");
+	assert.deepEqual(s.switched, [C]);
+});
+
+test("profileAllowlist requires an active profile with a non-empty list of provider names", () => {
+	const profiles = writeActiveProfile(ANTHROPIC_ONLY);
+	assert.deepEqual(profileAllowlist(profiles), { profile: "solo", providers: ["anthropic"] });
+	for (const uses of [undefined, "anthropic", [], [""], [" "], ["anthropic", null]]) {
+		writeActiveProfile(JSON.stringify({ uses }));
+		assert.equal(profileAllowlist(profiles), undefined, JSON.stringify(uses));
+	}
+	writeActiveProfile(ANTHROPIC_ONLY);
+	writeFileSync(join(profiles, "ACTIVE"), " \n");
+	assert.equal(profileAllowlist(profiles), undefined);
 });
 
 test("pinned session's subagent (header parentSession) inherits the pin", async () => {

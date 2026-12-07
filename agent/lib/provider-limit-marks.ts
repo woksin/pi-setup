@@ -29,6 +29,8 @@ export interface Interpreted {
 	since: number;
 }
 
+export const DEFAULT_MAX_MARK_MS = 3 * 3_600_000;
+
 /** Unambiguous plan/quota exhaustion. Anthropic's `rate_limit_error` is per model class, so it is not listed. */
 export const DEFAULT_ACCOUNT_WIDE = [/usage limit/i, /quota/i, /billing|credit balance|extra usage|upgrade your plan/i];
 const PLAIN_RATE_LIMIT = /\b429\b|rate[_\s-]?limit/i;
@@ -81,21 +83,26 @@ function entriesOf(raw: RawMarks): [string, MarkEntry][] {
 	return Object.entries(raw).filter(([, entry]) => entry && typeof entry.until === "number");
 }
 
-export function liveMarks(raw: RawMarks, now: number): RawMarks {
-	return Object.fromEntries(entriesOf(raw).filter(([, entry]) => entry.until > now));
+function effectiveUntil(entry: MarkEntry, maxMs: number): number {
+	return Number.isFinite(entry.since) && entry.since > 0 ? Math.min(entry.until, entry.since + maxMs) : entry.until;
 }
 
-/** The live mark with the latest `until` that blocks `ref` (its provider's account mark or its own model mark). */
-export function blockingMark(raw: RawMarks, ref: string, now: number, classify: Classify): Interpreted | undefined {
-	const blocking = entriesOf(liveMarks(raw, now))
-		.map(([key, entry]) => interpret(key, entry, classify))
+/** Keep raw entries live until the earlier of their stored expiry and `since + maxMs`, when `since` is usable. */
+export function liveMarks(raw: RawMarks, now: number, maxMs = DEFAULT_MAX_MARK_MS): RawMarks {
+	return Object.fromEntries(entriesOf(raw).filter(([, entry]) => effectiveUntil(entry, maxMs) > now));
+}
+
+/** The live mark with the latest effective expiry that blocks `ref` (its provider's account mark or its own model mark). */
+export function blockingMark(raw: RawMarks, ref: string, now: number, classify: Classify, maxMs = DEFAULT_MAX_MARK_MS): Interpreted | undefined {
+	const blocking = entriesOf(liveMarks(raw, now, maxMs))
+		.map(([key, entry]) => ({ ...interpret(key, entry, classify), until: effectiveUntil(entry, maxMs) }))
 		.filter((mark) => blocks(mark, ref));
 	return blocking.sort((x, y) => y.until - x.until)[0];
 }
 
-/** Add a mark (expired entries pruned, the later `until` kept). */
-export function merge(raw: RawMarks, key: string, entry: MarkEntry, now: number): RawMarks {
-	const next = liveMarks(raw, now);
+/** Add a mark (prune by effective expiry, keep the later raw `until` for the new mark). */
+export function merge(raw: RawMarks, key: string, entry: MarkEntry, now: number, maxMs = DEFAULT_MAX_MARK_MS): RawMarks {
+	const next = liveMarks(raw, now, maxMs);
 	const previous = next[key];
 	next[key] = previous && previous.until > entry.until ? { ...entry, until: previous.until } : entry;
 	return next;
