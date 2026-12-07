@@ -1,5 +1,6 @@
 """Isolated specs for the disk-growth sampler and bounded probe."""
 from datetime import datetime, timezone
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -130,10 +131,15 @@ class DiskGrowthTests(unittest.TestCase):
         self.assertIn('probe timed out/partial', notice.read_text())
         self.assertIn('Likely writers (mocked):', notice.read_text())
 
-    def write_lease(self, name, **values):
+    def write_lease(self, name, *, held=True, **values):
         state = self.agent / 'pi-phase/state'
         state.mkdir(parents=True, exist_ok=True)
-        (state / f'{name}.lock').touch()
+        lock = state / f'{name}.lock'
+        lock.touch()
+        if held:
+            fd = os.open(lock, os.O_RDWR)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         data = dict(token=name, pid=os.getpid(), kind='test', label=name,
                     cwd=str(self.home / 'repo space'), started=880)
         data.update(values)
@@ -157,12 +163,13 @@ class DiskGrowthTests(unittest.TestCase):
                                  '- build older build cwd=~/repo space elapsed=600s'])
         commands.run.assert_not_called()
 
-    def test_dead_lease_pid_is_skipped_without_status_fallback(self):
-        self.write_lease('direct-dead', pid=123456)
+    def test_unlocked_lease_without_groups_skips_process_probes_and_status(self):
+        self.write_lease('direct-dead', held=False, pid=123456)
         commands = Mock()
-        with patch.object(dg.os, 'kill', side_effect=ProcessLookupError) as kill:
+        with patch.object(dg.os, 'kill') as kill, patch.object(dg.subprocess, 'run') as ps:
             self.assertEqual(dg.phase_lines(commands, 180, str(self.home)), ['- none'])
-        kill.assert_called_once_with(123456, 0)
+        kill.assert_not_called()
+        ps.assert_not_called()
         commands.run.assert_not_called()
 
     def test_malformed_lease_files_are_skipped(self):
@@ -177,7 +184,7 @@ class DiskGrowthTests(unittest.TestCase):
                 patch.object(dg.os, 'kill') as kill:
             lines = dg.phase_lines(commands, 180, str(self.home))
         self.assertEqual(lines, ['- test direct-live cwd=~/repo space elapsed=120s'])
-        kill.assert_called_once_with(os.getpid(), 0)
+        kill.assert_not_called()
         commands.run.assert_not_called()
 
     def test_unreadable_lease_format_falls_back_to_status(self):

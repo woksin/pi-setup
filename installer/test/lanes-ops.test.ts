@@ -34,7 +34,12 @@ function fixture() {
       if (cmd === "git") return result(join(home, "repos/alpha/.git"));
       return result("", 1);
     } };
-  const session = (minutes: number) => { const dir = sessionDirFor(cwd, ctx.piAgentDir); mkdirSync(dir, { recursive: true }); const path = join(dir, "s.jsonl"); writeFileSync(path, "{}"); const at = new Date(now.getTime() - minutes * 60000); utimesSync(path, at, at); return path; };
+  const session = (minutes: number, parentSession?: string) => {
+    const dir = sessionDirFor(cwd, ctx.piAgentDir); mkdirSync(dir, { recursive: true });
+    const id = parentSession ? "child" : "s"; const path = join(dir, `${id}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: "session", id, cwd, parentSession }) + "\n");
+    const at = new Date(now.getTime() - minutes * 60000); utimesSync(path, at, at); return path;
+  };
   return { home, root, c, ctx, out, err, calls, cwd, messages, now, session, result, setRunning: (v: boolean) => running = v, setForeground: (v: boolean) => foreground = v, setBusy: (v: string) => busy = v,
     invoke: (...args: string[]) => main(["--dir", root, ...args], ctx) };
 }
@@ -71,6 +76,11 @@ test("backend unread marker, groups, ALL, mtime and atomic status", async () => 
   await backend.setStatus("L1", "closed at now"); assert.equal(await backend.status("L1"), "closed at now");
   assert.deepEqual(readdirSync(join(f.messages, "status")), ["L1.status"]);
   assert.equal(statSync(marker).mtimeMs, before);
+});
+test("a newer child session does not reset a lane's idle time", async () => {
+  const f = fixture(); const main = f.session(120); f.session(5, main);
+  assert.equal(await f.invoke("idle-check"), 0);
+  assert.equal(await f.invoke("idle-check", "--minutes", "121"), 1);
 });
 test("idle checks no pi, recent, missing session, strict threshold, config override and busy/suppressed/closed", async () => {
   const f = fixture(); assert.equal(await f.invoke("idle-check"), 1);

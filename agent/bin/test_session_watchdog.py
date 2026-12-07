@@ -46,8 +46,10 @@ class Base(unittest.TestCase):
         self.dir = sw.session_dir_for(self.cwd, self.sessions)
         os.makedirs(self.dir)
 
-    def write(self, records, name="s1", mtime=NOW - 5, sid="sid-1", pid=100, hb=True):
+    def write(self, records, name="s1", mtime=NOW - 5, sid="sid-1", pid=100, hb=True, parent=None):
         head = [{"type": "session", "id": sid, "cwd": self.cwd}, {"type": "session_info", "id": "x", "name": "worker#1"}]
+        if parent:
+            head[0]["parentSession"] = parent
         p = os.path.join(self.dir, f"2026-01-01T00-00-00Z_{sid}.jsonl")
         if hb:
             self.heartbeat(sid, pid)
@@ -471,6 +473,15 @@ class Alarms(Base):
                        mtime=NOW - 1000, sid=f"s{i}", pid=100 + i)
         sw.run(now=NOW, procs=self.procs(100, 101, 102), hb_dir=self.hb, messages_dir=self.msgs, sessions=self.sessions, swap=(0, 9999), level=80, fsevents_mb=0)
         sw.run(now=NOW + 120, procs=self.procs(100, 101, 102), hb_dir=self.hb, messages_dir=self.msgs, sessions=self.sessions, swap=(0, 9999), level=80, fsevents_mb=0)
+        self.assertEqual([c[0] for c in calls], ["silent"])
+
+    def test_fresh_subagent_does_not_mask_silent_main_sessions(self):
+        calls = self.patch_notify()
+        parent = self.write([], mtime=NOW - 1000)
+        self.write([], mtime=NOW - 1000, sid="sid-2", pid=101)
+        self.write([], hb=False, sid="child", parent=parent)
+        # A Pi without a heartbeat in this cwd brings the child log into the unmapped candidates.
+        self.run_wd(procs=self.procs(100, 101, 102))
         self.assertEqual([c[0] for c in calls], ["silent"])
 
     def test_not_silent_with_fresh_session_or_few_sessions(self):

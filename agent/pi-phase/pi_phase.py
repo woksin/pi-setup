@@ -3506,7 +3506,7 @@ def live_group_members(pgid, timeouts=(2,)):
 
 
 def live_groups(timeout):
-    """One bounded process-list snapshot for orphan guards, outside the coordinator."""
+    """One bounded process-list snapshot for orphan guards."""
     if timeout <= 0:
         return None
     try:
@@ -4247,6 +4247,67 @@ def remove_lease(path):
         path.unlink(missing_ok=True)
 
 
+def stale_lease_groups(path, cutoff):
+    """Return groups to verify before reaping, or None if the locked slot must be kept."""
+    record = path.with_suffix(".json")
+    try:
+        record.lstat()
+    except FileNotFoundError:
+        if (path.name.startswith("direct-") and path.name != LIGHT_SLOT
+                and path.stat().st_mtime < cutoff):
+            return set()  # Bare direct locks must pass the same snapshot check.
+        return None
+    data = metadata(record)
+    started = data.get("started")
+    if type(started) not in (int, float) or not -math.inf < started < cutoff:
+        return None  # Includes unreadable metadata, which has no start time.
+    if not isinstance(data.get("nestedGroups", []), list):
+        return None
+    return lease_groups(data)  # Retired records can still guard live nested groups.
+
+
+def lock_stale_lease(path, cutoff):
+    fd = lock_file(path)
+    if fd is None:
+        return None
+    groups = None
+    try:
+        groups = stale_lease_groups(path, cutoff)
+        return (path, fd, groups) if groups is not None else None
+    finally:
+        if groups is None:
+            unlock(fd)
+
+
+def reap_stale_leases(state):
+    """Caller holds the coordinator. Hold eligible slot FDs from before ps through unlink."""
+    cutoff = time.time() - 6 * 60 * 60
+    stale = []
+    try:
+        for path in state.glob("*.lock"):
+            if not path.name.startswith(("direct-", "heavy-", "fast-", "ci-", "integration-")):
+                continue
+            try:
+                lease = lock_stale_lease(path, cutoff)
+            except OSError:
+                continue
+            if lease is not None:
+                stale.append(lease)
+        live = live_groups(2) if stale else None
+        if live is None:
+            return
+        for path, _, groups in stale:
+            if groups & live:
+                continue
+            try:
+                remove_lease(path)
+            except OSError:
+                pass
+    finally:
+        for _, fd, _ in stale:
+            unlock(fd)
+
+
 def waiter_is_mine(waiter, session, lane):
     return bool((session and session == waiter.get("session")) or (lane and lane == waiter.get("lane")))
 
@@ -4438,6 +4499,8 @@ def status(state, configuration=CONFIG):
     observed = observe_high(state)
     with open(state / "coordinator.lock", "a+b") as coordinator:
         fcntl.flock(coordinator, fcntl.LOCK_EX)
+        # Status already prunes dead waiters; keep lease housekeeping off the admission path.
+        reap_stale_leases(state)
         owners = []
         for path in sorted(state.glob("*.lock")):
             if path.name == "coordinator.lock":
@@ -4452,7 +4515,7 @@ def status(state, configuration=CONFIG):
         direct = direct_waiters(state)
         grant = priority_grant(state)
         high = high_count(state, observed)
-    # No slow ps probe or terminal write while holding the shared coordinator.
+    # Reporting probes and terminal output do not need the coordinator.
     live = live_groups(2) if any(not busy and lease_groups(data) for _, data, busy in owners) else set()
     try:
         processes = process_snapshot() if owners else {}

@@ -738,14 +738,17 @@ def run_pass(budget, stuck, dry_run, no_memory, now, procs, hb_dir, messages_dir
              f"session-watchdog ({time.strftime('%H:%M')}): {len(possible)} stuck-looking session log(s), "
              "unconfirmed: session not positively mapped to a live process (no pi-orch heartbeat; a live pi "
              "process in the same cwd started before the log was last written).\n" + "\n".join(lines))
-    files = files + unmapped
-    # all sessions silent
-    if len(procs) >= SILENT_MIN_SESSIONS and files and all(now - m > SILENT_AFTER for _, m, _ in files) and due(state, "silent", now):
-        quiet = human(now - max(m for _, m, _ in files))
-        state["silent"] = now
-        emit("silent",
-             f"session-watchdog ({time.strftime('%H:%M')}): {len(procs)} live pi sessions and none has written a record for {quiet} (>15 min). "
-             "Possible host-wide stall (memory, network or provider).")
+    # Stuck detection above needs child logs. Silence is about the main sessions of the live pi processes.
+    if len(procs) >= SILENT_MIN_SESSIONS and due(state, "silent", now):
+        with budget.stage("silence-check"):
+            recent = sorted(files + unmapped, key=lambda entry: entry[1], reverse=True)
+            latest = next((m for path, m, _ in recent if not read_head_record(path).get("parentSession")), None)
+        if latest is not None and now - latest > SILENT_AFTER:
+            quiet = human(now - latest)
+            state["silent"] = now
+            emit("silent",
+                 f"session-watchdog ({time.strftime('%H:%M')}): {len(procs)} live pi sessions and none has written a record for {quiet} (>15 min). "
+                 "Possible host-wide stall (memory, network or provider).")
     # memory notices (notify-only)
     sw = None if no_memory else (swap_usage_mb(budget) if swap is None else swap)
     lv = None if no_memory else (memory_level(budget) if level == -1 else level)

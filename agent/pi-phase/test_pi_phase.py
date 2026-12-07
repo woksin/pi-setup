@@ -2946,6 +2946,41 @@ class PhaseTests(unittest.TestCase):
         self.assertNotIn("queued priority=", out)
         self.assertEqual(list((self.state / "waiters").glob("*.json")), [])
 
+    def test_status_reaps_only_old_unheld_leases_with_no_live_group(self):
+        self.state.mkdir()
+        now = time.time()
+        old = now - 7 * 3600
+        fixtures = [
+            ("direct-dead.lock", dict(started=old, pgid=40), False, False),
+            ("direct-held.lock", dict(started=old), True, True),
+            ("direct-live.lock", dict(started=old, pgid=42), False, True),
+            ("direct-retired.lock", dict(started=old, retired=True, nestedGroups=[42]), False, True),
+            ("direct-recent.lock", dict(started=now - 3600), False, True),
+            ("direct-bare.lock", None, False, False),
+            ("direct-bare-held.lock", None, True, True),
+            ("heavy-0.lock", dict(started=old), False, False),
+            (pi_phase.LIGHT_SLOT, None, False, True),
+        ]
+        for name, data, held, _ in fixtures:
+            lock = self.state / name
+            lock.touch()
+            os.utime(lock, (old, old))
+            if data is not None:
+                lock.with_suffix(".json").write_text(json.dumps(data))
+            if held:
+                fd = pi_phase.lock_file(lock)
+                self.assertIsNotNone(fd)
+                self.addCleanup(os.close, fd)
+        for live in (None, {42}):
+            with self.subTest(live=live), patch.object(pi_phase, "live_groups", return_value=live), \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(pi_phase.status(self.state, self.config), 0)
+                for name, data, _, kept in fixtures:
+                    lock = self.state / name
+                    preserved = kept or live is None
+                    self.assertEqual(lock.exists(), preserved or name == "heavy-0.lock", name)
+                    self.assertEqual(lock.with_suffix(".json").exists(), preserved and data is not None, name)
+
     def test_old_caller_without_registry_still_claims(self):
         self.waiter("queued")
         held = pi_phase.claim(self.state, pi_phase.slot_paths(self.state, "build", 1, 1, ()),
