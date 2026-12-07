@@ -2,7 +2,7 @@
 name: general-purpose
 display_name: Agent
 description: General-purpose agent (medium effort) for bounded multi-step tasks with a clear outcome. Give it ownership, constraints, checks and when to stop or escalate; leave ambiguous task shaping with the Opus orchestrator. For open-ended code search, use Explore instead.
-model: openai-codex/gpt-6.1-sol
+model: openai-codex/gpt-6.2-sol
 thinking: high
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false

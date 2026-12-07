@@ -1,9 +1,9 @@
 ---
 name: implementer
 display_name: Implementer
-description: Implementation worker (GPT-6.1 Sol, high) for well-specified coding tasks where tests and a review step exist — feature work, refactors, fixes with a clear spec. Also the preferred worker for security-related code, which Opus 5.5 may refuse in pi. Tends to rewrite nearby code (e.g. user-facing messages) more than asked, so its diff must be checked for scope; review follows the global tier policy. Give it the spec, the files it owns, and the test command.
+description: Implementation worker (GPT-6.2 Sol, high) for well-specified coding tasks where tests and a review step exist — feature work, refactors, fixes with a clear spec. Also the preferred worker for security-related code, which Opus 5.5 may refuse in pi. Tends to rewrite nearby code (e.g. user-facing messages) more than asked, so its diff must be checked for scope; review follows the global tier policy. Give it the spec, the files it owns, and the test command.
 color: blue
-model: openai-codex/gpt-6.1-sol
+model: openai-codex/gpt-6.2-sol
 thinking: high
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false

@@ -3,7 +3,7 @@ name: careful-implementer
 display_name: Careful implementer
 description: Behaviour-preserving implementation worker for existing-code changes where regressions, weak tests, UI behaviour or user-facing text matter. Use for well-scoped bug fixes and changes that must keep everything else intact.
 color: cyan
-model: openai-codex/gpt-6-astra
+model: openai-codex/gpt-6.2-astra
 thinking: medium
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false

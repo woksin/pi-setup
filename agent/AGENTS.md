@@ -37,6 +37,8 @@ Test promises that outlive the code: security/authorization, secret redaction, d
 
 One independent review by the other provider (`reviewer` for GPT-written work, `sol-reviewer` for Claude-written work), after the targeted check passed, only for tier A or a B change that touches a trust boundary, workflow permissions, untrusted-PR triggers or destructive/bulk actions. The two-provider `review` workflow is only for auth, credentials, secrets or production deployment. Block on correctness/security, not nits; at most one follow-up round, on the delta, for a named blocker. Everything else ships on green CI without review.
 
+A provider limit never parks a review. When the other provider is rate-limited, review now on the available provider with an agent type whose model differs from the author's (for GPT-written work usually `second-opinion`, for Claude-written work `reviewer`), and state "same-provider review: <provider> limited until <time>" in the PR or delivery evidence. Only the two-provider `review` workflow waits for the limit to clear, because a reviewer that ran on a fallback model is never certified; do other work meanwhile.
+
 ## CodeScene
 
 Not always-on. Before committing a change to production code, glance at `code_health_review` for the touched files and fix an obvious regression you introduced. Advisory: never a loop, never blocks a security or production fix, never refactor generated code.

@@ -1,11 +1,11 @@
 ---
 name: Plan
 display_name: Plan
-description: Read-only software architect (GPT-6 Astra, high) for bounded, well-defined architecture or implementation plans and design challenges. Opus orchestrates and shapes ambiguous overall tasks; give Plan a concrete question, constraints and expected output. Returns step-by-step plans, critical files and trade-offs.
+description: Read-only software architect (GPT-6.2 Astra, high) for bounded, well-defined architecture or implementation plans and design challenges. Opus orchestrates and shapes ambiguous overall tasks; give Plan a concrete question, constraints and expected output. Returns step-by-step plans, critical files and trade-offs.
 tools: read, bash, grep, find, ls
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: false
-model: openai-codex/gpt-6-astra
+model: openai-codex/gpt-6.2-astra
 thinking: high
 prompt_mode: replace
 ---

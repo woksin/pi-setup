@@ -1,7 +1,7 @@
 ---
 name: slice-implementer
 display_name: Slice Implementer
-description: Implementation worker (Claude Haiku 5.5, medium) for one already-designed event-model slice or a small Screenplay MCP edit with explicit files/commands and a validation gate. Use for low-context Screenplay/Cratis slice implementation. Do NOT use for event-model design, cross-slice architecture, security/authorization, concurrency, migrations or debugging.
+description: Implementation worker (GPT-6.1 Terra, medium) for one already-designed event-model slice or a small Screenplay MCP edit with explicit files/commands and a validation gate. Use for low-context Screenplay/Cratis slice implementation. Do NOT use for event-model design, cross-slice architecture, security/authorization, concurrency, migrations or debugging.
 color: cyan
 model: openai-codex/gpt-6.1-terra
 thinking: medium

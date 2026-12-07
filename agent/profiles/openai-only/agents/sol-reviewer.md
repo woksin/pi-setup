@@ -1,9 +1,9 @@
 ---
 name: sol-reviewer
 display_name: Sol reviewer
-description: 'Read-only reviewer (GPT-6.1 Sol, high) for routine checks of a single slice, commit or small diff. Uses ChatGPT and does not draw on Anthropic limits. Default GPT reviewer for Claude-written work, and the GPT side of the review workflow. Not for security sign-off on its own — use the review workflow with deep: true for that. Cannot edit files.'
+description: 'Read-only reviewer (GPT-6.2 Sol, high) for routine checks of a single slice, commit or small diff. Uses ChatGPT and does not draw on Anthropic limits. Default GPT reviewer for Claude-written work, and the GPT side of the review workflow. Not for security sign-off on its own — use the review workflow with deep: true for that. Cannot edit files.'
 color: orange
-model: openai-codex/gpt-6.1-sol
+model: openai-codex/gpt-6.2-sol
 thinking: high
 tools: read, bash, grep, find, ls
 extensions: [kill-guard, cratis-cli-guard, exact-model-guard, model-provenance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask]
