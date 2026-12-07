@@ -5,34 +5,37 @@ Active profile: **openai-only** (`~/.pi/agent/bin/pi-profile`). Use only `openai
 Delegate by agent type; each type pins its model and thinking level. Never pass a `model` override to `Agent`.
 
 ### Practical defaults
-- Main session: **GPT-6.1 Sol, high** for coding and orchestration. Use medium for straightforward questions; escalate to **GPT-6 Astra, high** for named hard design, debugging or reasoning tasks.
+- Main session: **GPT-6.2 Sol, high** for coding and orchestration. Use medium for straightforward questions; escalate to **GPT-6.2 Astra, high** for named hard design, debugging or reasoning tasks.
 - Routine search, mechanical work, operations legwork, copy editing and source gathering: GPT-6.1 Terra (low, or medium for prose-editor and scout). Terra scores 4–6 points below Sol on Artificial Analysis (Coding Agent Index 48 vs 54) at about 44% lower cost per task. It has a much lower hallucination rate (38%, down from 88%), and the ChatGPT/Codex allowance covers substantially more Terra work than Sol work. OpenAI keeps Sol and Astra for the hardest coding. Synthesis, operations and cleanup: Sol medium/low. Implementation: Sol high with explicit scope and test gates.
 - Behaviour-preserving implementation, architecture and substantial writing: Astra medium/high. Reserve xhigh for a specific hard reasoning problem or deep review, not every task.
 - Keep model IDs explicit. Do not choose a newer-looking alias solely by name or assert benchmark advantages without evidence. GPT-6 Luna remains an optional manually selected alternative, not an unvalidated default worker.
 
 ### Agent routing
-- `careful-implementer`: GPT-6 Astra, medium
-- `cleanup-steward`: GPT-6.1 Sol, medium
-- `content-writer`: GPT-6 Astra, high
-- `cratis-cli`: GPT-6.1 Sol, high
-- `doc-writer`: GPT-6 Astra, medium
+- `careful-implementer`: GPT-6.2 Astra, medium
+- `cleanup-steward`: GPT-6.2 Sol, medium
+- `content-writer`: GPT-6.2 Astra, high
+- `cratis-cli`: GPT-6.2 Sol, high
+- `doc-writer`: GPT-6.2 Astra, medium
 - `Explore`: GPT-6.1 Terra, low
-- `general-purpose`: GPT-6.1 Sol, high
+- `general-purpose`: GPT-6.2 Sol, high
 - `grunt`: GPT-6.1 Terra, low
-- `implementer`: GPT-6.1 Sol, high
+- `implementer`: GPT-6.2 Sol, high
 - `ops`: GPT-6.1 Terra, low
-- `opus-implementer`: GPT-6 Astra, high (legacy agent name retained for compatibility)
-- `Plan`: GPT-6 Astra, high
-- `planner`: GPT-6 Astra, high
+- `opus-implementer`: GPT-6.2 Astra, high (legacy agent name retained for compatibility)
+- `Plan`: GPT-6.2 Astra, high
+- `planner`: GPT-6.2 Astra, high
 - `prose-editor`: GPT-6.1 Terra, medium
-- `reviewer`: GPT-6 Astra, high
+- `reviewer`: GPT-6.2 Astra, high
 - `scout`: GPT-6.1 Terra, medium
-- `second-opinion`: GPT-6 Astra, xhigh
-- `sol-reviewer`: GPT-6.1 Sol, high
+- `second-opinion`: GPT-6.2 Astra, xhigh
+- `slice-implementer`: GPT-6.1 Terra, medium (single approved event-model slice or Screenplay MCP edit; validation required)
+- `sol-reviewer`: GPT-6.2 Sol, high
 
 ### Review policy while this profile is active
 - This explicitly replaces the global cross-provider requirement: review is **cross-model within OpenAI**, not cross-provider. It offers less provider diversity; do not claim otherwise or invoke Claude to satisfy the old requirement.
-- Quick review: Astra for Sol/GPT-written work, Sol for Astra-written work. Full review: independent Sol and Astra reviews, with blocking findings adversarially checked by the other model. Deep mode raises Astra to xhigh. Before merge, run the full `review` workflow and require `passed: true`; retain the existing fail-closed and three-round rules.
+- Quick review: Astra for Sol/GPT-written work, Sol for Astra-written work. Full review: independent Sol and Astra reviews, with blocking findings adversarially checked by the other model. Deep mode raises Astra to xhigh. One cross-model review (the quick review above) for tier A or a B change touching a trust boundary; run the full `review` workflow and require `passed: true` only for auth, credentials, secrets or production deployment, retaining its fail-closed rule. At most one follow-up round, on the delta, as in "Review" in the global rules.
+- Provider limits: follow "Review" in the global rules — this profile has a single provider, so wait for the limit to clear or use the other model's reviewer type within the provider, and record the limit.
+- Delivery: in a train-managed repo, hand branch, exact SHA, gate evidence and release-note bullets to the repo's delivery owner; never open an item PR, also after a model fallback, resume or compaction (see 'Default loop' and 'Git, GitHub and shipping').
 - Reviewers remain read-only; checks must obey execution budgets and scope. Agent names do not indicate provider: `reviewer` and `opus-implementer` both use OpenAI here.
 
 ### Usage

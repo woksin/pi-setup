@@ -3,7 +3,7 @@
  *
  * Each file is edited by its own `grunt` agent (GPT-6 Luna), one file per agent, so
  * agents never touch the same file. If a gate command is given it must pass afterwards;
- * if it fails, the `implementer` (GPT-6.1 Sol) fixes the fallout under the same gate.
+ * if it fails, the `implementer` (GPT-6.2 Sol) fixes the fallout under the same gate.
  *
  * args: {
  *   instructions: string    — the exact mechanical change to apply to each file
@@ -22,7 +22,7 @@ export const meta = {
     { title: 'Discover', detail: 'list target files if none were given' },
     { title: 'Edit', detail: 'one grunt (GPT-6 Luna) per file' },
     { title: 'Verify', detail: 'run the gate command' },
-    { title: 'Fix', detail: 'implementer (GPT-6.1 Sol) fixes gate failures' },
+    { title: 'Fix', detail: 'implementer (GPT-6.2 Sol) fixes gate failures' },
   ],
 }
 

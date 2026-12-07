@@ -1,7 +1,7 @@
 ---
 name: sol-reviewer
 display_name: Sol reviewer
-description: 'Read-only reviewer (Claude Sonnet 5.5, medium) for routine checks of a single slice, commit or small diff — including work written by implementer. Cheaper than reviewer (Opus 5.5) and does not draw on Anthropic limits. Default GPT reviewer for Claude-written work, and the GPT side of the review workflow. Not for security sign-off on its own — use the review workflow with deep: true for that. Cannot edit files.'
+description: 'Read-only reviewer (Claude Sonnet 5.5, medium) for routine checks of a single slice, commit or small diff. Uses ChatGPT and does not draw on Anthropic limits. Default GPT reviewer for Claude-written work, and the GPT side of the review workflow. Not for security sign-off on its own — use the review workflow with deep: true for that. Cannot edit files.'
 color: orange
 model: anthropic/claude-sonnet-5-5
 thinking: medium

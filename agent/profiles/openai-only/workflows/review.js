@@ -4,7 +4,7 @@
  * and reuses caller-carried full passing verdicts for identical committed scope.
  *
  * profile:begin summary
- * Full mode (default, openai-only profile): GPT-6.1 Sol (`sol-reviewer`, high) and GPT-6 Astra (`reviewer`, high)
+ * Full mode (default, openai-only profile): GPT-6.2 Sol (`sol-reviewer`, high) and GPT-6.2 Astra (`reviewer`, high)
  * review independently; each one's findings are then checked by the OTHER model,
  * which tries to refute them. Cross-model, NOT cross-provider: all agents are pinned to openai-codex.
  * author: sol or astra; legacy gpt/claude authors count as Sol-written, so Astra reviews them.
@@ -112,22 +112,22 @@ export const meta = {
 // profile:begin routing
 // Pinned models, not provider labels. Keep synchronized with agent frontmatter.
 const AGENT_MODELS = {
-  reviewer: 'openai-codex/gpt-6-astra',
-  'sol-reviewer': 'openai-codex/gpt-6.1-sol',
-  'second-opinion': 'openai-codex/gpt-6-astra',
+  reviewer: 'openai-codex/gpt-6.2-astra',
+  'sol-reviewer': 'openai-codex/gpt-6.2-sol',
+  'second-opinion': 'openai-codex/gpt-6.2-astra',
 }
 // Review sides in lane order; the first side is the default author side. Lane, security and verify labels derive from the keys.
 const ROUTING = {
-  sol: { agentType: 'sol-reviewer', name: 'GPT-6.1 Sol', reviewEffort: 'high' },
-  astra: { agentType: 'reviewer', name: 'GPT-6 Astra', reviewEffort: 'high' },
+  sol: { agentType: 'sol-reviewer', name: 'GPT-6.2 Sol', reviewEffort: 'high' },
+  astra: { agentType: 'reviewer', name: 'GPT-6.2 Astra', reviewEffort: 'high' },
 }
 // Sides that run on a different agent in deep mode.
 const DEEP_ROUTING = {
-  astra: { agentType: 'second-opinion', name: 'GPT-6 Astra', reviewEffort: 'xhigh' },
+  astra: { agentType: 'second-opinion', name: 'GPT-6.2 Astra', reviewEffort: 'xhigh' },
 }
 const QUICK_ROUTING = {
-  sol: { agentType: 'sol-reviewer', name: 'GPT-6.1 Sol', reviewEffort: 'high' },
-  astra: { agentType: 'reviewer', name: 'GPT-6 Astra', reviewEffort: 'high' },
+  sol: { agentType: 'sol-reviewer', name: 'GPT-6.2 Sol', reviewEffort: 'high' },
+  astra: { agentType: 'reviewer', name: 'GPT-6.2 Astra', reviewEffort: 'high' },
 }
 // Accepted args.author values -> the side that wrote the work.
 const AUTHOR_SIDES = { sol: 'sol', astra: 'astra', gpt: 'sol', claude: 'sol' }

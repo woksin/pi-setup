@@ -1,9 +1,9 @@
 ---
 name: cleanup-steward
 display_name: Cleanup steward
-description: Post-work cleanup operator. Inventories task outputs, worktrees, branches, caches and processes, and reconciles the GitHub issues the work touched (status, closing completed or obsolete issues); performs only explicitly authorised, safety-checked cleanup and reports everything retained.
+description: Post-work cleanup operator (status, closing completed or obsolete issues). Inventories task outputs, worktrees, branches, caches and processes, and reconciles the GitHub issues the work touched (status, closing completed or obsolete issues); performs only explicitly authorised, safety-checked cleanup and reports everything retained.
 color: yellow
-model: openai-codex/gpt-6.1-sol
+model: openai-codex/gpt-6.2-sol
 thinking: medium
 extensions: [kill-guard, provider-fallback, ai-work-lifecycle, issue-work, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: true

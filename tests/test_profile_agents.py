@@ -1,6 +1,8 @@
 """Profile agent files must carry the same body as the shared agent (only frontmatter differs)."""
 import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -117,13 +119,42 @@ class AnthropicOnlyProfiles(unittest.TestCase):
                         self.assertNotIn(banned, text)
         self.assertGreater(checked, 0, "no anthropic-only profile found")
 
-    def test_touched_profiles_have_every_balanced_agent(self):
-        profiles = ROOT / "agent" / "profiles"
-        expected = {p.name for p in (profiles / "balanced" / "agents").glob("*.md")}
-        for name in ("balanced-anthropic", "anthropic-heavy"):
-            with self.subTest(profile=name):
-                have = {p.name for p in (profiles / name / "agents").glob("*.md")}
-                self.assertEqual(expected - have, set(), f"{name} lacks agents")
+    def test_every_profile_has_every_base_agent_and_nothing_else(self):
+        expected = {p.name for p in AGENTS.glob("*.md")}
+        profiles = sorted(p for p in (ROOT / "agent" / "profiles").iterdir() if p.is_dir())
+        self.assertTrue(profiles, "no profiles found")
+        for profile in profiles:
+            with self.subTest(profile=profile.name):
+                have = {p.name for p in (profile / "agents").glob("*.md")}
+                self.assertEqual(expected - have, set(), f"{profile.name} lacks agents")
+                self.assertEqual(have - expected, set(), f"{profile.name} has agents absent from base")
+
+
+class ProfileSync(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is not on PATH; cannot run the sync --check scripts")
+    def test_generated_profile_files_are_current(self):
+        for script in ("sync-profile-agents.mjs", "sync-review-workflow.mjs"):
+            with self.subTest(script=script):
+                result = subprocess.run(["node", str(ROOT / "tools" / script), "--check"],
+                                        cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class CrossProviderReviewers(unittest.TestCase):
+    def test_reviewer_and_sol_reviewer_pin_different_providers(self):
+        def provider(profile, agent):
+            text = (profile / "agents" / f"{agent}.md").read_text(encoding="utf-8")
+            return re.search(r"^model: *([^/\s]+)/", text, re.MULTILINE).group(1)
+
+        checked = 0
+        for pj in sorted((ROOT / "agent" / "profiles").glob("*/profile.json")):
+            uses = json.loads(pj.read_text(encoding="utf-8")).get("uses", [])
+            if "anthropic" not in uses or "openai-codex" not in uses:
+                continue
+            checked += 1
+            with self.subTest(profile=pj.parent.name):
+                self.assertNotEqual(provider(pj.parent, "reviewer"), provider(pj.parent, "sol-reviewer"))
+        self.assertGreater(checked, 0, "no two-provider profile found")
 
 
 class LeanProfile(unittest.TestCase):
