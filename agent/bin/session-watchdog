@@ -405,6 +405,62 @@ def unmapped_candidates(procs, mapped_pids, mapped_files, now, sessions=SESSIONS
     return files
 
 
+SUBAGENT_DONE = ("completed", "stopped", "failed", "error")
+SUBAGENT_RECORD = b'"subagents:record"'
+SUBAGENT_ID_RE = re.compile(r"^[0-9a-f]{8,}$")
+
+
+def read_head_record(path):
+    try:
+        with open(path, "rb") as f:
+            r = json.loads(f.readline(HEAD_BYTES))
+    except (OSError, ValueError):
+        return {}
+    return r if isinstance(r, dict) and r.get("type") == "session" else {}
+
+
+def _record_end(ln):
+    try:
+        r = json.loads(ln)
+    except ValueError:
+        return None, None
+    data = r.get("data") if isinstance(r, dict) else None
+    if not isinstance(data, dict) or data.get("status") not in SUBAGENT_DONE:
+        return None, None
+    done = data.get("completedAt")
+    done = done / 1000 if isinstance(done, (int, float)) else parse_ts(r.get("timestamp"))
+    return data, done
+
+
+def subagent_ended(path, name, since, sessions=SESSIONS):
+    """True when a parent session records this subagent log's run as ended (completed, stopped, failed, error)
+    at or after `since` (the pending record). A stopped subagent's log stays mid-call forever, and a parent
+    pi process in the same cwd keeps it inside the unmapped mtime window. A resumed run writes newer
+    records, so its pending call is newer than the old terminal record and is still analysed."""
+    head = read_head_record(path)
+    agent = name.rsplit("#", 1)[1] if name and "#" in name else ""
+    agent = agent if SUBAGENT_ID_RE.match(agent) else None  # subagent names end in #<first 8 hex of the id>
+    parents = [head["parentSession"]] if isinstance(head.get("parentSession"), str) else []
+    if not parents and agent and isinstance(head.get("cwd"), str):
+        parents = [p for p in glob.glob(os.path.join(session_dir_for(head["cwd"], sessions), "*.jsonl")) if p != path]
+    for parent in parents:
+        try:
+            if os.stat(parent).st_mtime < since:
+                continue  # an ending recorded after the pending call makes the parent newer
+            with open(parent, "rb") as f:
+                for ln in f:
+                    if SUBAGENT_RECORD not in ln:
+                        continue
+                    data, done = _record_end(ln)
+                    if data is None or done is None or done < since:
+                        continue
+                    if data.get("sessionFile") == path or (agent and str(data.get("id", "")).startswith(agent)):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 def session_facts(path):
     """(last record epoch, last turn-end epoch) from one bounded tail read; None where not in the tail."""
     recs, _ = read_tail_records(path, BOARD_TAIL)
@@ -640,6 +696,8 @@ def run_pass(budget, stuck, dry_run, no_memory, now, procs, hb_dir, messages_dir
                 if not info or now - info["since"] <= threshold(info):
                     continue
                 sid, hcwd, name = read_head_info(path)
+                if not confirmed and subagent_ended(path, name, info["since"], sessions):
+                    continue
                 sid = sid or os.path.basename(path)
                 key = f"{sid}|{info['record_id']}" + ("" if confirmed else "|unmapped")
                 if now - notified.get(key, 0) < RENOTIFY:
