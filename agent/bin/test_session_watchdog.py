@@ -335,6 +335,44 @@ class Mapping(Base):
         with open(os.path.join(self.msgs, f)) as fh:
             self.assertIn("unconfirmed: session not positively mapped to a live process", fh.read())
 
+    def subagent(self, parent_header=True, status="stopped", completed=NOW - 300, pending=NOW - 900):
+        """A subagent log stopped mid-call plus a parent main session recording that run's end."""
+        parent = os.path.join(self.dir, "2026-01-01T00-00-00Z_main.jsonl")
+        p = os.path.join(self.dir, "2026-01-01T00-00-01Z_sub.jsonl")
+        header = {"type": "session", "id": "sub", "cwd": self.cwd}
+        if parent_header:
+            header["parentSession"] = parent
+        recs = [header, {"type": "session_info", "id": "x", "name": "implementer#6a3f76f9"},
+                msg("a", pending, "assistant", [call("c1", command="hang")], stopReason="toolUse")]
+        with open(p, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in recs)
+        os.utime(p, (pending, pending))
+        rec = {"type": "custom", "customType": "subagents:record", "timestamp": iso(completed),
+               "data": {"id": "6a3f76f9-39af-44a", "status": status, "completedAt": completed * 1000,
+                        "sessionFile": p if parent_header else "elsewhere"}}
+        with open(parent, "w") as f:
+            for r in ({"type": "session", "id": "main", "cwd": self.cwd}, rec):
+                f.write(json.dumps(r) + "\n")
+        os.utime(parent, (completed, completed))
+
+    def test_unmapped_subagent_ended_by_its_parent_is_dead(self):
+        for parent_header in (True, False):
+            for status in ("stopped", "completed", "failed", "error"):
+                with self.subTest(parent_header=parent_header, status=status):
+                    calls = self.patch_notify()
+                    self.subagent(parent_header, status)
+                    self.run_wd(procs=self.procs(100, start=NOW - 5000))
+                    self.assertEqual(calls, [])
+
+    def test_unmapped_subagent_still_running_or_resumed_is_reported(self):
+        for status, completed in (("running", NOW - 300), ("stopped", NOW - 1000)):  # resumed after the old end
+            with self.subTest(status=status):
+                shutil.rmtree(sw.STATE_DIR, ignore_errors=True)  # no renotify suppression between cases
+                calls = self.patch_notify()
+                self.subagent(status=status, completed=completed)
+                self.run_wd(procs=self.procs(100, start=NOW - 5000))
+                self.assertEqual([c[0] for c in calls], ["possibly-stuck"])
+
     def test_unmapped_file_older_than_youngest_process_is_ignored(self):
         calls = self.patch_notify()
         self.write(self.stuck_rec(), hb=False, mtime=NOW - 100)
