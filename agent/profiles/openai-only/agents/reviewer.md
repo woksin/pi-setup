@@ -1,7 +1,7 @@
 ---
 name: reviewer
 display_name: Reviewer
-description: Read-only reviewer (GPT-6 Astra, high). Use it to review work produced by GPT models (implementer, grunt, second-opinion) — code, documents, analyses, plans — so a different provider checks it. Also a careful reader for analysis of source data. For a routine check of one slice or small diff, prefer sol-reviewer; before merge, use the review workflow. Cannot edit files.
+description: Read-only reviewer (GPT-6 Astra, high). Use it to review work produced by GPT models (implementer, second-opinion) — code, documents, analyses, plans — so a different provider checks it. Also a careful reader for analysis of source data. For a routine check of one slice or small diff, prefer sol-reviewer; before merge, use the review workflow. Cannot edit files.
 color: orange
 model: openai-codex/gpt-6-astra
 thinking: high
