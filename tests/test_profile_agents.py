@@ -37,7 +37,7 @@ class BalancedRouting(unittest.TestCase):
             ("anthropic/claude-sonnet-5-5", "medium", "general-purpose careful-implementer doc-writer Plan"),
             ("anthropic/claude-opus-5-5", "high", "planner"),
             ("anthropic/claude-opus-5-5", "medium", "content-writer"),
-            ("anthropic/claude-fable-5-2", "medium", "opus-implementer reviewer"),
+            ("anthropic/claude-opus-5-5", "medium", "opus-implementer reviewer"),
             ("openai-codex/gpt-6.2-sol", "high", "implementer sol-reviewer"),
             ("openai-codex/gpt-6.2-sol", "medium", "cleanup-steward cratis-cli"),
             ("openai-codex/gpt-6.2-astra", "high", "second-opinion"),
@@ -186,7 +186,7 @@ class LeanProfile(unittest.TestCase):
             "scout": ("anthropic/claude-haiku-5-5", "medium"),
             "Explore": ("anthropic/claude-haiku-5-5", "low"),
             "implementer": ("openai-codex/gpt-6.2-sol", "high"),
-            "reviewer": ("anthropic/claude-fable-5-2", "medium"),
+            "reviewer": ("anthropic/claude-opus-5-5", "medium"),
         }
         for name, (model, thinking) in expected.items():
             with self.subTest(agent=name):

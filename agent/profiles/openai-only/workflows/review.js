@@ -27,7 +27,7 @@
  * for exploitable ones), never drop them. Added 2026-10-29 after GHSA-qr53-922q-xh7r slipped through review.
  *
  * Quick mode: one review by the provider that did NOT write the work, no verification:
- * GPT-6.2 Sol (`sol-reviewer`, high) for Claude-written work, Fable 5.2 (`reviewer`, medium)
+ * GPT-6.2 Sol (`sol-reviewer`, high) for Claude-written work, Opus 5.5 (`reviewer`, medium)
  * for GPT-written work.
  *
  * args: {
@@ -37,7 +37,7 @@
  *   diff?: string — diff text for that lint; no filesystem/git access and no extra agent call.
  *   author?:  "claude" | "gpt"  — who wrote the work; REQUIRED in quick mode, recommended in full mode.
  *                        `implementer` (Sol) output is "gpt"; Claude agents (general-purpose, careful-implementer,
- *                        opus-implementer, the main session) are "claude". In full mode with author "gpt", Fable's
+ *                        opus-implementer, the main session) are "claude". In full mode with author "gpt", Opus's
  *                        findings are verified by GPT-6.2 Astra rather than by Sol, so Sol never adjudicates
  *                        findings against its own model's work.
  *   tier?:    'A' | 'B' | 'C' — B with a known author and no required review runs quick automatically (unless quick:false);

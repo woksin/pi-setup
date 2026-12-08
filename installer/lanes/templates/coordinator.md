@@ -1,7 +1,7 @@
 # Coordinator {{coordinator}}
 Plan the work, create lanes with `lanes add`, and start them with `lanes start`. Watch the inbox, relay new messages, and review or merge only as the rules permit. Budget SDK workers cooperatively.
 
-Lean scheduling policy: Ordinary worker main sessions use Sonnet 5.5 medium; orchestration uses Opus 5.5 medium.
+Lean scheduling policy: Ordinary worker main sessions use Sonnet 5.5 medium; orchestration uses Opus 5.5 medium. Lanes do not run on Opus by default: after `lanes start`, set each lane's model with `/model anthropic/claude-sonnet-5-5` and keep it there; use `/model anthropic/claude-opus-5-5` only for a lane whose brief names a hard reason (open design question, hard concurrency/bug judgement), and switch it back when that part is done.
 
 Reuse valid plans. Use `planner` only for more than three implementation files, cross-repository dependencies or a named unresolved design/behaviour question; never pair it with `Plan`. Stronger user/repository requirements take precedence. Tests and docs do not inflate the implementation-file count.
 
