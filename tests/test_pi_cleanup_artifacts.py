@@ -333,11 +333,93 @@ class TempLeftoverTests(ReclaimFixture):
                 cleanup.apply_tmp(ctx, row)
         self.assertEqual([p.exists() for p in (directory, plain, young)], [False, False, True])
 
+    def apply_caches(self, *flags, clock=lambda: 0):
+        argv = ['--apply', '--only', 'caches', '--roots', str(self.home), '--json', *flags]
+        args = cleanup.parse_args(argv)
+        args.steps = ['caches']  # Exercise the scheduled caches path without other cleanup steps.
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for target, value in (('LOG_DIR', str(self.tmp)), ('LOG_FILE', str(self.tmp / 'cleanup.log')),
+                                  ('LOCK_FILE', str(self.tmp / 'lock')),
+                                  ('SESSIONS_DIR', str(self.tmp / 'sessions'))):
+                stack.enter_context(patch.object(cleanup, target, value))
+            for target, result in (('discover', []), ('docker_running', False), ('which', None),
+                                   ('extend_path', None), ('file_open_state', False),
+                                   ('take_snapshot', cleanup.PathSet([]))):
+                stack.enter_context(patch.object(cleanup, target, return_value=result))
+            stack.enter_context(patch.object(cleanup, 'parse_args', return_value=args))
+            stack.enter_context(patch.object(cleanup.time, 'monotonic', clock))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            self.assertEqual(cleanup.main(argv), 0)
+        return json.loads(out.getvalue())['steps']['caches'], err.getvalue()
+
+    def test_session_gzip_runs_before_temp_removal(self):
+        for flags in ((), ('--scheduled',)):
+            with self.subTest(flags=flags):
+                target = self.entry('tmp1.tmp', 2, directory=False)
+                session = self.tmp / 'sessions' / 'old.jsonl'
+                session.parent.mkdir(exist_ok=True)
+                session.write_text('{}\n')
+                self.age(session, 40)
+                compressed = session.with_suffix('.jsonl.gz')
+                gzip_completed = []
+                unlink = os.unlink
+
+                def observe(path, *args, **kwargs):
+                    if path == str(target):
+                        gzip_completed.append(compressed.is_file() and not session.exists())
+                    return unlink(path, *args, **kwargs)
+
+                with patch.object(cleanup.os, 'unlink', observe):
+                    self.apply_caches(*flags)
+                self.assertEqual(gzip_completed, [True])
+                compressed.unlink()
+
+    def test_tmp_budget_defers_remaining_entries_and_emits_time_progress(self):
+        for flags, advance in ((('--budget', '10'), 16),
+                               (('--scheduled', '--budget', '10'), 16),
+                               (('--scheduled', '--caches-step-seconds', '10'), 16),
+                               ((), 600)):
+            with self.subTest(flags=flags):
+                paths = [self.entry(f'tmp{i}.tmp', 2, directory=False) for i in range(3)]
+                now = 0
+                unlink = os.unlink
+
+                def slow_removal(path, *args, **kwargs):
+                    nonlocal now
+                    if path == str(paths[0]):
+                        now += advance
+                    return unlink(path, *args, **kwargs)
+
+                with patch.object(cleanup.os, 'unlink', slow_removal):
+                    report, stderr = self.apply_caches(*flags, clock=lambda: now)
+                self.assertEqual([p.exists() for p in paths], [False, True, True])
+                self.assertEqual(report['tmp_remaining'], 2)
+                rows = {row['tmp_path']: row for row in report['items'] if 'tmp_path' in row}
+                for p in paths[1:]:
+                    self.assertEqual((rows[str(p)]['action'], rows[str(p)]['reason']),
+                                     ('skip', 'apply budget exhausted'))
+                    p.unlink()
+                for token in ('processed=1', 'removed=1', 'skipped=0'):
+                    self.assertIn(token, stderr)
+
+    def test_tmp_progress_reports_processed_count_without_elapsed_time(self):
+        for flags in ((), ('--scheduled',)):
+            with self.subTest(flags=flags):
+                for i in range(1001):
+                    self.entry(f'tmp{i:04d}.tmp', 2 if i else 0, directory=False)
+                report, stderr = self.apply_caches('--budget', '0', *flags)
+                self.assertEqual(sum(it.get('result') == 'removed' for it in report['items']), 1000)
+                for token in ('processed=1000', 'removed=999', 'skipped=1'):
+                    self.assertIn(token, stderr)
+
     def test_dry_run_plan_measures_a_bounded_number_of_directories(self):
         for index in range(cleanup.TMP_MEASURE_MAX + 5):
             self.entry(f'lanes-{index:03d}', 2)
-        sizes = [r['size'] for r in cleanup.plan_tmp(self.ctx())]
-        self.assertEqual(sum(size is not None for size in sizes), cleanup.TMP_MEASURE_MAX)
+        rows = cleanup.plan_tmp(self.ctx())
+        self.assertEqual(sum(r['size'] is not None for r in rows), cleanup.TMP_MEASURE_MAX)
+        self.assertEqual(sum(r['action'] == 'run' for r in rows), cleanup.TMP_MEASURE_MAX + 5)
 
     def test_extra_roots_come_from_tmpdir_and_getconf(self):
         real = os.path.realpath(self.root)
