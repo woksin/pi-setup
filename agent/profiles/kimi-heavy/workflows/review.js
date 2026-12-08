@@ -294,8 +294,15 @@ const reviewAgent = async (prompt, opts, name) => {
   return res
 }
 // Why a partition failed: `agentError(label)` is an optional host global (absent on older hosts, so this degrades to no reason).
+// The host's generic no-StructuredOutput text usually hides an exact-model-guard stop (0 tokens; pi-setup#253): name the likely causes.
+const NO_STRUCTURED = 'did not report its answer through StructuredOutput'
+const GUARD_HINT = 'no StructuredOutput (often an exact-model-guard stop: model override or stale agents, /reload)'
 const failureReason = label => {
-  try { const r = typeof agentError === 'function' ? agentError(label) : undefined; return typeof r === 'string' && r.trim() ? shown(r.trim(), 60) : '' } catch { return '' }
+  try {
+    const r = typeof agentError === 'function' ? agentError(label) : undefined
+    if (typeof r !== 'string' || !r.trim()) return ''
+    return r.includes(NO_STRUCTURED) ? GUARD_HINT : shown(r.trim(), 60)
+  } catch { return '' }
 }
 const failedText = (name, label) => { const r = failureReason(label); return r ? `${name} review failed: ${r}` : `${name} review failed` }
 const runtimeReviewers = () => runtimeRuns.sort((a, b) => a.label.localeCompare(b.label))

@@ -807,6 +807,9 @@ test("failed review partitions say why when the host exposes agentError, and deg
   assert.deepEqual(thrown.result.incomplete, bare.result.incomplete);
   const nonString = await runReview({ ...base, quick: true }, { override: () => null, agentError: () => ({ a: 1 }) });
   assert.match(nonString.result.error, /^[^:]+ review failed$/);
+  // (d) the host's generic no-StructuredOutput text points at the likely exact-model-guard stop (#253)
+  const guard = await runReview(base, { override: () => null, agentError: () => "The agent did not report its answer through StructuredOutput." });
+  for (const t of guard.result.incomplete) { assert.ok(t.length <= 170, t); assert.match(t, /review failed: no StructuredOutput \(often an exact-model-guard stop/); }
 });
 
 test("nine blockers preserve the gate, coverage and all six reviewer records", async () => {

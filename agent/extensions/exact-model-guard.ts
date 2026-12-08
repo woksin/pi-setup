@@ -17,6 +17,9 @@
  * Known gap: a nested spawn selects from its parent's config directory, which can be a fourth directory (a
  * worktree-isolated parent); only diverging same-name definitions across those copies are affected.
  * The process root (the interactive or headless main session, which auto-loads every extension) is untouched.
+ * A per-call `model` override on a guarded agent type is a mismatch by design and stops the child. pi-subagents
+ * 0.26.x reports such a self-aborted child as completed with empty text (or the generic no-StructuredOutput
+ * failure for schema calls); the reason is in this guard's transcript entry and stderr (pi-setup#253).
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
