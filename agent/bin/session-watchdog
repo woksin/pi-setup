@@ -419,6 +419,24 @@ def read_head_record(path):
     return r if isinstance(r, dict) and r.get("type") == "session" else {}
 
 
+def mapped_child_active(mapped, procs, since):
+    """Recent writes by a child of a heartbeat-mapped session count toward lane activity."""
+    for directory in {os.path.dirname(path) for path in mapped}:
+        for path in glob.iglob(os.path.join(directory, "*.jsonl")):
+            if path in mapped:
+                continue
+            try:
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                continue
+            if mtime < since:
+                continue
+            parent = read_head_record(path).get("parentSession")
+            if isinstance(parent, str) and parent in mapped and mtime > procs[mapped[parent]][1]:
+                return True
+    return False
+
+
 def _record_end(ln):
     try:
         r = json.loads(ln)
@@ -738,12 +756,13 @@ def run_pass(budget, stuck, dry_run, no_memory, now, procs, hb_dir, messages_dir
              f"session-watchdog ({time.strftime('%H:%M')}): {len(possible)} stuck-looking session log(s), "
              "unconfirmed: session not positively mapped to a live process (no pi-orch heartbeat; a live pi "
              "process in the same cwd started before the log was last written).\n" + "\n".join(lines))
-    # Stuck detection above needs child logs. Silence is about the main sessions of the live pi processes.
-    if len(procs) >= SILENT_MIN_SESSIONS and due(state, "silent", now):
+    activity = files + unmapped
+    latest = max((mtime for _, mtime, _ in activity), default=None)
+    if len(procs) >= SILENT_MIN_SESSIONS and latest is not None and now - latest > SILENT_AFTER and due(state, "silent", now):
+        # Unmapped candidates already include child logs. A mapped parent can have active children too.
         with budget.stage("silence-check"):
-            recent = sorted(files + unmapped, key=lambda entry: entry[1], reverse=True)
-            latest = next((m for path, m, _ in recent if not read_head_record(path).get("parentSession")), None)
-        if latest is not None and now - latest > SILENT_AFTER:
+            child_active = mapped_child_active(mapped, procs, now - SILENT_AFTER)
+        if not child_active:
             quiet = human(now - latest)
             state["silent"] = now
             emit("silent",

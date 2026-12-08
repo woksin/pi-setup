@@ -475,14 +475,17 @@ class Alarms(Base):
         sw.run(now=NOW + 120, procs=self.procs(100, 101, 102), hb_dir=self.hb, messages_dir=self.msgs, sessions=self.sessions, swap=(0, 9999), level=80, fsevents_mb=0)
         self.assertEqual([c[0] for c in calls], ["silent"])
 
-    def test_fresh_subagent_does_not_mask_silent_main_sessions(self):
+    def test_fresh_subagent_prevents_silent_alarm(self):
         calls = self.patch_notify()
         parent = self.write([], mtime=NOW - 1000)
         self.write([], mtime=NOW - 1000, sid="sid-2", pid=101)
         self.write([], hb=False, sid="child", parent=parent)
-        # A Pi without a heartbeat in this cwd brings the child log into the unmapped candidates.
-        self.run_wd(procs=self.procs(100, 101, 102))
-        self.assertEqual([c[0] for c in calls], ["silent"])
+        for all_mapped in (False, True):
+            with self.subTest(all_mapped=all_mapped):
+                if all_mapped:
+                    self.write([], mtime=NOW - 1000, sid="sid-3", pid=102)
+                self.run_wd(procs=self.procs(100, 101, 102))
+                self.assertEqual(calls, [])
 
     def test_not_silent_with_fresh_session_or_few_sessions(self):
         calls = self.patch_notify()

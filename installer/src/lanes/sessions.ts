@@ -23,7 +23,8 @@ export function isChildSession(path: string): boolean {
     } finally { closeSync(fd); }
   } catch { return false; } // Only a child header is evidence to exclude the file.
 }
-export function idleMinutes(cwd: string, ctx: LanesCtx): number | undefined {
+/** Child writes count as activity unless the caller is showing the main session's age. */
+export function idleMinutes(cwd: string, ctx: LanesCtx, { mainOnly = false } = {}): number | undefined {
   try {
     const dir = sessionDirFor(cwd, ctx.piAgentDir);
     let latest = -Infinity;
@@ -31,7 +32,7 @@ export function idleMinutes(cwd: string, ctx: LanesCtx): number | undefined {
       const path = join(dir, name);
       const st = statSync(path);
       if (!st.isFile() || st.mtimeMs <= latest) continue;
-      if (!isChildSession(path)) latest = st.mtimeMs;
+      if (!mainOnly || !isChildSession(path)) latest = st.mtimeMs;
     }
     return latest === -Infinity ? undefined : Math.max(0, Math.floor((ctx.now().getTime() - latest) / 60000));
   } catch { return undefined; }

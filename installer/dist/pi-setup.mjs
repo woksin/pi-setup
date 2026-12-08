@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: af6b66da8c27e704dae8b1ae8968de548063d1f26626ad8bdab72df6ffbedf72
+// pi-setup-source-sha256: 9b3c86ae49b420e682b118a4c63f165def9e33d3bcd3eed73ae0ec8fdc5d8a58
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1317,7 +1317,7 @@ function isChildSession(path2) {
     return false;
   }
 }
-function idleMinutes(cwd, ctx) {
+function idleMinutes(cwd, ctx, { mainOnly = false } = {}) {
   try {
     const dir = sessionDirFor(cwd, ctx.piAgentDir);
     let latest = -Infinity;
@@ -1325,7 +1325,7 @@ function idleMinutes(cwd, ctx) {
       const path2 = join8(dir, name);
       const st = statSync5(path2);
       if (!st.isFile() || st.mtimeMs <= latest) continue;
-      if (!isChildSession(path2)) latest = st.mtimeMs;
+      if (!mainOnly || !isChildSession(path2)) latest = st.mtimeMs;
     }
     return latest === -Infinity ? void 0 : Math.max(0, Math.floor((ctx.now().getTime() - latest) / 6e4));
   } catch {
@@ -4008,7 +4008,7 @@ async function readRoster(c2, root, ctx, register2) {
   const messages2 = await readMessages(c2, root, ctx);
   const lanes = rosterSeeds(c2, root, ctx);
   const idle2 = /* @__PURE__ */ new Map();
-  for (const cwd of /* @__PURE__ */ new Set([...lanes.map((l2) => l2.cwd), ...livePiProcesses(processes.procs, data).map((p) => p.cwd)])) idle2.set(cwd, idleMinutes(cwd, ctx) ?? null);
+  for (const cwd of /* @__PURE__ */ new Set([...lanes.map((l2) => l2.cwd), ...livePiProcesses(processes.procs, data).map((p) => p.cwd)])) idle2.set(cwd, idleMinutes(cwd, ctx, { mainOnly: true }) ?? null);
   return {
     lanes,
     processes,
@@ -6024,7 +6024,7 @@ async function status(c2, root, ctx, all = false) {
       lane.repo ?? "-",
       lane.branch ?? "-",
       pid,
-      String(idleMinutes(lane.cwd, ctx) ?? "-"),
+      String(idleMinutes(lane.cwd, ctx, { mainOnly: true }) ?? "-"),
       await backend.status(lane.id) || "-",
       lastMessage2(messages2[0], ctx)
     ]);
