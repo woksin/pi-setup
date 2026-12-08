@@ -1,4 +1,6 @@
-import importlib.machinery, importlib.util, os, tempfile, unittest
+import fcntl, importlib.machinery, importlib.util, json, os, subprocess, tempfile, unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 P = os.path.join(os.path.dirname(os.path.abspath(__file__)), "disk-growth")
 loader = importlib.machinery.SourceFileLoader("disk_growth", P)
@@ -17,6 +19,45 @@ class PostNotice(unittest.TestCase):
             for name in names:
                 with open(os.path.join(tmp, name)) as f:
                     self.assertEqual(f.read(), "disk is growing")
+
+
+class LeaseAttribution(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.state = self.home / ".pi/agent/pi-phase/state"
+        self.state.mkdir(parents=True)
+        self.commands = Mock()
+
+    def lease(self, label, **groups):
+        path = self.state / f"direct-{label}.lock"
+        path.touch()
+        path.with_suffix(".json").write_text(json.dumps(dict(
+            pid=os.getpid(), kind="test", label=label, cwd=str(self.home), started=880, **groups)))
+        return path
+
+    def phases(self):
+        with patch.object(dg.time, "time", return_value=1000):
+            return dg.phase_lines(self.commands, 180, str(self.home))
+
+    def test_held_lock_or_live_group_counts_but_reused_pid_does_not(self):
+        self.lease("reused", pgid=200)
+        self.lease("orphan", pgid=300, nestedGroups=[400])
+        held = self.lease("held")
+        with held.open("rb+") as lock, patch.object(dg.subprocess, "run") as ps:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ps.return_value.stdout = "200 200 Z\n400 400 S\n"
+            self.assertEqual(self.phases(), ["- test held cwd=~ elapsed=120s",
+                                             "- test orphan cwd=~ elapsed=120s"])
+        ps.assert_called_once()
+        self.commands.run.assert_not_called()
+
+    def test_failed_group_probe_falls_back_to_pid(self):
+        self.lease("unknown", pgid=300)
+        with patch.object(dg.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 2)):
+            self.assertEqual(self.phases(), ["- test unknown cwd=~ elapsed=120s"])
+        self.commands.run.assert_not_called()
 
 
 if __name__ == "__main__":

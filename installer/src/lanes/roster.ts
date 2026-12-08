@@ -94,7 +94,7 @@ export async function readRoster(c: Config, root: string, ctx: LanesCtx, registe
   const statusDir = ctx.env.LANE_STATUS_DIR || (c.messages.dir ? join(expand(c.messages.dir, c, root, ctx.home), "status") : join(ctx.piAgentDir, "lane-status"));
   const statuses = readStatuses(statusDir); const messages = await readMessages(c, root, ctx);
   const lanes = rosterSeeds(c, root, ctx); const idle = new Map<string, number | null>();
-  for (const cwd of new Set([...lanes.map(l => l.cwd), ...livePiProcesses(processes.procs, data).map(p => p.cwd)])) idle.set(cwd, idleMinutes(cwd, ctx) ?? null);
+  for (const cwd of new Set([...lanes.map(l => l.cwd), ...livePiProcesses(processes.procs, data).map(p => p.cwd)])) idle.set(cwd, idleMinutes(cwd, ctx, { mainOnly: true }) ?? null);
   return { lanes, processes, registrations: checkedRegistrations, registrationParents: parents, register: data, heartbeats: heartbeats.values, sessions: sessions.values, statuses: statuses.values,
     messages: messages.values, idle, broadcast: c.messages.broadcast, sources: { lanes: { status: "ok", count: lanes.length },
       processes: { status: processes.ok ? "ok" : "error", count: processes.procs.length, ...(!processes.ok ? { detail: "process discovery unavailable or incomplete" } : {}) },

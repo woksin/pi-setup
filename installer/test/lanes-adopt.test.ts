@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tempDir, REPO } from "./helpers/home.ts";
 import type { LanesCtx } from "../src/lanes/ctx.ts";
@@ -112,6 +112,19 @@ test("newest JSONL fallback works and conflicting lease/heartbeat identities are
   f.put(join(f.home, ".pi/orch/heartbeats/bad.json"), JSON.stringify({ pid: p.pid, cwd: p.cwd, sessionId: "other" }));
   assert.equal(await f.invoke("adopt", "--write"), 0, f.err.join("\n"));
   assert.deepEqual(loadConfig(f.root).lanes.map(l => l.id), ["L5"]); assert.match(f.out.join("\n"), /signals disagree: session identity/);
+});
+test("adoption falls back to the main session instead of its newer child", async () => {
+  const f = fixture(); const cwd = join(f.home, "fallback"); mkdirSync(cwd);
+  f.rows.push({ pid: 200, cwd, tty: "ttys020", session: "main" });
+  const dir = sessionDirFor(cwd, f.ctx.piAgentDir);
+  const main = f.put(join(dir, "main.jsonl"), JSON.stringify({ type: "session", id: "main", cwd }) + "\n");
+  const child = f.put(join(dir, "child.jsonl"), JSON.stringify({ type: "session", id: "child", cwd, parentSession: main }) + "\n");
+  utimesSync(main, 1000, 1000); utimesSync(child, 2000, 2000);
+  for (const [sessionId, lane] of [["main", "L5"], ["child", "L6"]]) {
+    f.put(join(f.ctx.piAgentDir, `user-questions/lanes/${sessionId}.json`), JSON.stringify({ lane, sessionId }));
+  }
+  assert.equal(await f.invoke("adopt", "--write"), 0, f.err.join("\n"));
+  assert.deepEqual(loadConfig(f.root).lanes.map(l => l.id), ["L5"]);
 });
 test("adopt tolerates a missing managed worktrees directory and preserves missing lanes", async () => {
   const f = fixture(); f.add("L3c"); const c = defaults(f.root, f.home);

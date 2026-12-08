@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, uti
 import { join } from "node:path";
 import { assertTempHome, REPO, tempDir } from "./helpers/home.ts";
 import { main } from "../src/lanes/main.ts";
-import { defaults, saveConfig } from "../src/lanes/config.ts";
+import { defaults, loadConfig, saveConfig } from "../src/lanes/config.ts";
 import { FileBackend } from "../src/lanes/backend.ts";
 import { sessionDirFor } from "../src/lanes/names.ts";
 import { parseStatus, suppressed } from "../src/lanes/status-line.ts";
@@ -34,7 +34,12 @@ function fixture() {
       if (cmd === "git") return result(join(home, "repos/alpha/.git"));
       return result("", 1);
     } };
-  const session = (minutes: number) => { const dir = sessionDirFor(cwd, ctx.piAgentDir); mkdirSync(dir, { recursive: true }); const path = join(dir, "s.jsonl"); writeFileSync(path, "{}"); const at = new Date(now.getTime() - minutes * 60000); utimesSync(path, at, at); return path; };
+  const session = (minutes: number, parentSession?: string) => {
+    const dir = sessionDirFor(cwd, ctx.piAgentDir); mkdirSync(dir, { recursive: true });
+    const id = parentSession ? "child" : "s"; const path = join(dir, `${id}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: "session", id, cwd, parentSession }) + "\n");
+    const at = new Date(now.getTime() - minutes * 60000); utimesSync(path, at, at); return path;
+  };
   return { home, root, c, ctx, out, err, calls, cwd, messages, now, session, result, setRunning: (v: boolean) => running = v, setForeground: (v: boolean) => foreground = v, setBusy: (v: string) => busy = v,
     invoke: (...args: string[]) => main(["--dir", root, ...args], ctx) };
 }
@@ -71,6 +76,20 @@ test("backend unread marker, groups, ALL, mtime and atomic status", async () => 
   await backend.setStatus("L1", "closed at now"); assert.equal(await backend.status("L1"), "closed at now");
   assert.deepEqual(readdirSync(join(f.messages, "status")), ["L1.status"]);
   assert.equal(statSync(marker).mtimeMs, before);
+});
+test("idle-check counts recent child writes as lane activity", async () => {
+  const f = fixture(); const main = f.session(120.1);
+  assert.equal(await f.invoke("idle-check"), 0);
+  f.session(5, main);
+  assert.equal(await f.invoke("idle-check"), 1);
+});
+test("who and status display the main session's age despite a newer child", async () => {
+  const f = fixture(); const main = f.session(120.1); f.session(5, main);
+  assert.equal(await f.invoke("who", "--json"), 0);
+  assert.equal(JSON.parse(f.out.pop()!).rows.find((row: { lane: string }) => row.lane === "L1")?.idleMinutes, 120);
+  assert.equal(await f.invoke("status"), 0);
+  const [heading, ...rows] = f.out.pop()!.split("\n").map(line => line.trim().split(/\s{2,}/));
+  assert.equal(rows.find(row => row[0] === "L1")?.[heading.indexOf("IDLE")], "120");
 });
 test("idle checks no pi, recent, missing session, strict threshold, config override and busy/suppressed/closed", async () => {
   const f = fixture(); assert.equal(await f.invoke("idle-check"), 1);
@@ -199,13 +218,18 @@ test("close --quit busy/recent/timeout cannot mark or send; print does not injec
     assert.equal(readdirSync(f.messages).filter((n) => n.endsWith(".md")).length, 0);
   }
 });
-test("close --quit sends guarded quit and only closes after exit", async () => {
-  const f = fixture(); f.session(10); f.c.terminal.backend = "tmux"; saveConfig(f.root, f.c);
+test("close --quit waits for child activity to stop and only closes after exit", async () => {
+  const f = fixture(); const main = f.session(10); f.c.terminal.backend = "tmux"; saveConfig(f.root, f.c);
   const run = f.ctx.run;
   f.ctx.run = async (cmd, args, opts) => {
     if (cmd === "tmux") { f.calls.push({ cmd, args }); return f.result(args[0] === "list-panes" ? "/dev/ttys003 %1" : ""); }
     return run(cmd, args, opts);
   };
+  f.session(1, main);
+  assert.equal(await f.invoke("close", "L1", "--quit"), 1);
+  assert.ok(!f.calls.some((c) => c.cmd === "tmux"));
+  assert.equal(loadConfig(f.root).lanes[0].closed, undefined);
+  f.session(10, main);
   assert.equal(await f.invoke("close", "L1", "--quit"), 0);
   assert.ok(f.calls.some((c) => c.cmd === "tmux" && c.args.includes("/quit")));
   assert.ok(existsSync(join(f.messages, "status/L1.status")));
