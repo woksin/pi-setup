@@ -130,7 +130,7 @@ import tempfile
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 
 # ----------------------------------------------------------------------------
 # constants
@@ -1881,8 +1881,70 @@ def tmp_min_age(name, is_dir):
     return TMP_DAY_AGE if any(fnmatch.fnmatchcase(name, pat) for pat in TMP_FILE_PATTERNS) else None
 
 
+DOTNET_TMP_NAMES = (
+    (re.compile(r"dotnet-diagnostic-([0-9]+)-([0-9]+)-socket"), "socket", statmod.S_IFSOCK),
+    (re.compile(r"clr-debug-pipe-([0-9]+)-([0-9]+)-(?:in|out)"), "pipe", statmod.S_IFIFO),
+)
+
+
+def dotnet_tmp_name(name):
+    for pattern, kind, mode in DOTNET_TMP_NAMES:
+        match = pattern.fullmatch(name)
+        if match:
+            pid, key = map(int, match.groups())
+            return kind, mode, pid, key
+    return None
+
+
 def tmp_known_name(name):
-    return tmp_min_age(name, True) is not None or tmp_min_age(name, False) is not None
+    return (tmp_min_age(name, True) is not None or tmp_min_age(name, False) is not None
+            or dotnet_tmp_name(name) is not None)
+
+
+def dotnet_tmp_start(pid):
+    # Read wall-clock start time like the Darwin runtime key, but avoid DST ambiguity.
+    rc, out, err = run(["/bin/ps", "-o", "pid=,lstart=", "-p", str(pid)], timeout=2,
+                       env=dict(ENV, TZ="UTC0"))
+    if rc or err:
+        return None
+    try:
+        reported_pid, start = out.strip().split(maxsplit=1)
+        if reported_pid == str(pid):
+            utc = datetime.strptime(start, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+            return int(utc.timestamp())
+    except ValueError:
+        pass
+    return None
+
+
+def dotnet_tmp_owner_reason(pid, key):
+    # Only rely on the epoch-seconds key on macOS. pid=0 would probe a process group.
+    if sys.platform != "darwin" or not 0 < pid <= 2**31 - 1 or key <= 0:
+        return "owner unknown"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass  # A process exists; only a known start time can prove PID reuse.
+    except OSError:
+        return "owner unknown"
+    start = dotnet_tmp_start(pid)
+    if start is None or start <= 0:
+        return "owner unknown"
+    return "owner alive" if abs(start - key) <= 5 else None
+
+
+def dotnet_tmp_state(path, now, mode):
+    try:
+        st = os.lstat(path)
+    except OSError as error:
+        return None, str(error)
+    if statmod.S_IFMT(st.st_mode) != mode or st.st_uid != os.getuid():
+        return None, "not a user-owned .NET endpoint"
+    if now - st.st_mtime < TMP_MIN_AGE:
+        return None, f"younger than {TMP_MIN_AGE // 3600} hours"
+    return (st.st_dev, st.st_ino, st.st_mtime_ns), None
 
 
 def tmp_state(path, now, clone=False):
@@ -1990,6 +2052,22 @@ def tmp_size(path, measured):
     return du_bytes(path, 1)
 
 
+def dotnet_tmp_entry(ctx, path, endpoint, root, retention):
+    kind, mode, pid, key = endpoint
+    identity, reason = dotnet_tmp_state(path, ctx.now, mode)
+    if not reason:
+        # A recursive root check covers retention records anywhere under it and KEEP
+        # markers in its ancestors; a socket/FIFO cannot itself contain a marker.
+        if root not in retention:
+            retention[root] = retained_reason(root) is not None
+        if retention[root]:
+            reason = retained_reason(path)
+    if not reason:
+        reason = dotnet_tmp_owner_reason(pid, key)
+    return {"name": f"dotnet {kind} {path}", "tmp_path": path, "dotnet_tmp": True,
+            "identity": identity, "size": 0, "action": "skip" if reason else "run", "reason": reason}
+
+
 def tmp_entry(ctx, path, measured, clone=False, lines=None):
     identity, reason = tmp_state(path, ctx.now, clone)
     if not reason and (ctx.snap is None or ctx.snap.first_inside(path) or tmp_locked(path)):
@@ -2008,6 +2086,7 @@ def tmp_entry(ctx, path, measured, clone=False, lines=None):
 def iter_tmp(ctx):
     seen = set()
     measured = [0]
+    retention = {}
     for root in tmp_roots():
         if root in seen:
             continue
@@ -2017,7 +2096,10 @@ def iter_tmp(ctx):
         except OSError:
             continue
         for name in ctx.items(names):
-            if tmp_known_name(name):
+            endpoint = dotnet_tmp_name(name)
+            if endpoint:
+                yield dotnet_tmp_entry(ctx, os.path.join(root, name), endpoint, root, retention)
+            elif tmp_known_name(name):
                 yield tmp_entry(ctx, os.path.join(root, name), measured)
     clones = tmp_clone_roots()
     lines = command_lines() if clones else None
@@ -2030,9 +2112,37 @@ def iter_tmp(ctx):
             yield tmp_entry(ctx, os.path.join(root, name), measured, clone=True, lines=lines)
 
 
-def apply_tmp(ctx, item):
+def apply_dotnet_tmp(item):
     path = item["tmp_path"]
-    # Fresh global snapshot is mandatory for EACH removal, not only the cache plan.
+    endpoint = dotnet_tmp_name(os.path.basename(path))
+    # The planner uses a resolved tmp root; do not follow a replacement symlink.
+    root = os.path.dirname(path)
+    if not endpoint or item.get("clone") or os.path.realpath(root) != root:
+        item.update(action="skip", reason="endpoint identity changed")
+        return
+    _, mode, pid, key = endpoint
+    reason = retained_reason(path) or dotnet_tmp_owner_reason(pid, key)
+    if not reason:
+        # Check the inode last: even a short start-time lookup may race a path replacement.
+        identity, reason = dotnet_tmp_state(path, time.time(), mode)
+        if not reason and identity != item["identity"]:
+            reason = "endpoint identity changed"
+    if reason:
+        item.update(action="skip", reason=reason)
+        return
+    try:
+        os.unlink(path)
+        item["result"] = "removed"
+    except OSError as error:
+        item["result"] = f"failed: {error}"
+
+
+def apply_tmp(ctx, item):
+    if item.get("dotnet_tmp"):
+        apply_dotnet_tmp(item)
+        return
+    path = item["tmp_path"]
+    # Fresh global snapshot is mandatory for EACH other removal, not only the cache plan.
     try:
         snapshot = take_snapshot()
     except SnapshotError:
@@ -2612,7 +2722,9 @@ def apply_scheduled_nuget(ctx, it):
 
 def apply_caches(ctx: Ctx, plan):
     protect_cache_items(plan["items"])
-    ctx.snap = take_snapshot()  # refreshed open-file view, used below
+    # Scheduled cleanup can supply a batch consisting of just one .NET endpoint.
+    if not (plan["items"] and all(it.get("dotnet_tmp") for it in plan["items"])):
+        ctx.snap = take_snapshot()  # refreshed open-file view, used below
     for it in ctx.items(plan["items"]):
         if it["action"] != "run":
             continue
