@@ -1241,7 +1241,7 @@ def config(path, *, notes=None):
             if notes is not None:
                 notes.add(message)
 
-    defaults = dict(heavy_slots=2, integration_slots=1, msbuild_max_cpu=0,
+    defaults = dict(heavy_slots=2, integration_slots=1, msbuild_max_cpu=0, msbuild_hard_links=False,
                     container_test_detection="hint", cold_worktree_hint=True, memory_admission=False,
                     phase_nice=0, rss_cap_mb=12288, skip_passed_integration=False, max_high=3,
                     host_pressure=dict(mode="off"), cpu_budget=dict(mode="off"), memory_guard=dict(memory_guard.DEFAULTS),
@@ -1322,7 +1322,8 @@ def config_fields(settings):
     fast = options["fast_lane"] or {}
     summary = dict(heavySlots=heavy, integrationSlots=integration,
                    fastSlots=fast.get("slots"), fastMaxS=fast.get("max_expected_s"),
-                   msbuildMaxCpu=options["msbuild_max_cpu"], phaseNice=options["phase_nice"],
+                   msbuildMaxCpu=options["msbuild_max_cpu"], msbuildHardLinks=options["msbuild_hard_links"],
+                   phaseNice=options["phase_nice"],
                    memoryAdmission=bool(options["memory_admission"]), hostPressure=mode("host_pressure"),
                    cpuBudget=mode("cpu_budget"), hangTimeout=mode("hang_timeout"),
                    reapBuildServers=mode("reap_build_servers"), skipCrossWorktree=options["skip_cross_worktree"],
@@ -5246,6 +5247,11 @@ def run(args, state, configuration, output=None):
             note("cold worktree (no obj within depth 3); consider reusing a warm lane worktree")
         if args.kind in ("build", "test", "integration"):
             child_env = scrubbed_environment(child_env)
+            if options["msbuild_hard_links"]:
+                for key in ("CreateHardLinksForCopyLocalIfPossible", "CreateHardLinksForCopyFilesToOutputDirectoryIfPossible",
+                            "CreateHardLinksForAdditionalFilesIfPossible", "CreateHardLinksForPublishFilesIfPossible"):
+                    child_env.setdefault(key, "true")
+                note("msbuild hard links on (msbuild_hard_links)")
             child_env.setdefault("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
             child_env.setdefault("MSBUILDDISABLENODEREUSE", "1")
             compiler_id = shared_compilation_id(child_env, token)

@@ -19,7 +19,7 @@ CPUS = os.cpu_count() or 1
 
 
 def settings_for(**options):
-    base = dict(msbuild_max_cpu=3, phase_nice=0, memory_admission=False, skip_cross_worktree=False,
+    base = dict(msbuild_max_cpu=3, msbuild_hard_links=False, phase_nice=0, memory_admission=False, skip_cross_worktree=False,
                 host_pressure=dict(mode="observe"), cpu_budget=dict(mode="observe"), hang_timeout=dict(mode="off"),
                 reap_build_servers=dict(mode="observe"), queue_order=dict(mode="shortest-first"),
                 fast_lane=dict(slots=3, max_expected_s=120))
@@ -135,7 +135,7 @@ class ConfigFieldTests(unittest.TestCase):
         reordered = dict(reversed(list(settings_for().options.items())))
         self.assertEqual(pi_phase.config_fields(pi_phase.PhaseConfig(5, 1, reordered))[0], one[0])
         self.assertEqual(one[1], dict(heavySlots=5, integrationSlots=1, fastSlots=3, fastMaxS=120, msbuildMaxCpu=3,
-                                      phaseNice=0, memoryAdmission=False, hostPressure="observe",
+                                      msbuildHardLinks=False, phaseNice=0, memoryAdmission=False, hostPressure="observe",
                                       cpuBudget="observe", hangTimeout="off", reapBuildServers="observe",
                                       skipCrossWorktree=False, queueOrder="shortest-first"))
 
@@ -390,6 +390,30 @@ class RunBase(unittest.TestCase):
     def records(self):
         return [json.loads(line) for path in sorted((self.state / "ledger").glob("*.jsonl"))
                 for line in path.read_text().splitlines()]
+
+
+class MSBuildHardLinkTests(RunBase):
+    def test_phase_child_environment(self):
+        keys = ("CreateHardLinksForCopyLocalIfPossible", "CreateHardLinksForCopyFilesToOutputDirectoryIfPossible",
+                "CreateHardLinksForAdditionalFilesIfPossible", "CreateHardLinksForPublishFilesIfPossible")
+        script = "import json, os, sys; print(json.dumps({k: os.environ[k] for k in sys.argv[1:] if k in os.environ}))"
+        log = self.root / "child.log"
+        base_env = dict(PATH=os.environ["PATH"], HOME=str(self.root), PYTHONDONTWRITEBYTECODE="1")
+        cases = [(kind, True, {}, dict.fromkeys(keys, "true")) for kind in ("build", "test", "integration")]
+        override = {keys[0]: "false"}
+        cases.append(("build", True, override, dict.fromkeys(keys, "true") | override))
+        cases.extend(("build", value, {}, {}) for value in (None, False, "yes"))
+        cases.append(("ci", True, {}, {}))
+        for kind, value, extra_env, expected in cases:
+            with self.subTest(kind=kind, value=value, extra_env=extra_env):
+                self.write_config(**({} if value is None else {"msbuild_hard_links": value}))
+                ci_flags = ["--repo", "owner/repo", "--pr", "1", "--commit", "c"] if kind == "ci" else []
+                with patch.dict(os.environ, base_env | extra_env, clear=True):
+                    code, output, errors = self.run_phase([sys.executable, "-c", script, *keys],
+                                                          "--log", str(log), "--tail", "0", *ci_flags, kind=kind)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(json.loads(log.read_text()), expected)
+                self.assertEqual("invalid msbuild_hard_links" in output, value == "yes")
 
 
 class RunRecordTests(RunBase):
