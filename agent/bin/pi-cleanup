@@ -9,9 +9,10 @@ Usage: pi-cleanup [--apply] [--only STEPS] [--idle-days N] [--worktree-min-idle-
 
   (default)          dry run: print the plan, change nothing; use existing remote refs
   --apply            execute the plan
-  --budget SECONDS   overall dry-run deadline (default 180; 0 unlimited). Unfinished
-                     sections are not measured (budget), never removable. Ignored by --apply.
-                     Shares are divided across selected steps; unused time rolls forward.
+  --budget SECONDS   overall dry-run deadline (default 180). Unfinished sections are
+                     not measured (budget), never removable. With --apply this limits the
+                     tmp sweep instead (default 600); 0 removes this limit in either mode.
+                     Dry-run shares are divided across steps; unused time rolls forward.
                      Text sections stream immediately; --json remains one complete document.
                      Incomplete text dry runs exit 3; JSON keeps exit 0 and lists incomplete sections.
   --only STEPS       comma list of build,worktrees,docker,caches,handoffs,bins (default: all six)
@@ -171,6 +172,8 @@ TMP_DAY_PREFIXES = ("pisetup-test.", "pisetup-", "lanes-", "cratis-guard-", "pfb
 TMP_FILE_PATTERNS = ("pi-bash-*.log", "tmp*.tmp", "*.keychain", "*.keychain-db")
 TMP_DAY_AGE = 24 * 3600
 TMP_MEASURE_MAX = 20  # directories measured with du per plan (some hold 160k files)
+TMP_APPLY_SECONDS = 600
+TMP_APPLY_BUDGET_REASON = "apply budget exhausted"
 CHROME_CLONE_NAME = "com.google.Chrome.code_sign_clone"
 
 BUILD_DIRS = {
@@ -649,6 +652,7 @@ class Ctx:
         self.docker_unresponsive = False
         self.checkouts = []  # discovered checkouts; empty = unknown, which switches the dev-image rule off
         self.deadline = None
+        self.tmp_sweep = None
         self.fetched = {}  # parent repo -> (rc, error) of this run's one fetch
 
     def items(self, items):
@@ -2005,29 +2009,64 @@ def tmp_entry(ctx, path, measured, clone=False, lines=None):
     return entry
 
 
-def iter_tmp(ctx):
-    seen = set()
+class TmpApplySweep:
+    """Cooperative tmp deadline: do not start a new removal after time runs out."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.last = time.monotonic()
+        seconds = ctx.args.tmp_apply_seconds
+        self.end = self.last + seconds if seconds else None
+        self.processed = self.removed = self.skipped = self.failed = self.last_count = 0
+
+    def ready(self):
+        return self.ctx.ready() and (self.end is None or time.monotonic() < self.end)
+
+    def record(self, entry):
+        self.processed += 1
+        self.removed += entry.get("result") == "removed"
+        self.skipped += entry["action"] == "skip"
+        self.failed = self.processed - self.removed - self.skipped
+        now = time.monotonic()
+        if self.processed - self.last_count >= 1000 or now - self.last >= 15:
+            print(f"tmp apply: processed={self.processed} removed={self.removed} "
+                  f"skipped={self.skipped} failed={self.failed}", file=sys.stderr, flush=True)
+            self.last, self.last_count = now, self.processed
+
+
+def iter_tmp(ctx, sweep=None):
     measured = [0]
-    for root in tmp_roots():
-        if root in seen:
-            continue
-        seen.add(root)
+
+    def entries(root, names, clone=False, lines=None):
+        checked = 0
+        for name in ctx.items(names):
+            if sweep is not None and not sweep.ready():
+                break
+            checked += 1
+            if clone or tmp_known_name(name):
+                yield tmp_entry(ctx, os.path.join(root, name), measured, clone=clone, lines=lines)
+        if sweep is not None:
+            # Count the backlog without doing eligibility or size checks after the deadline.
+            for name in names[checked:]:
+                if clone or tmp_known_name(name):
+                    path = os.path.join(root, name)
+                    yield {"name": "temporary entry " + path, "tmp_path": path,
+                           "action": "skip", "reason": TMP_APPLY_BUDGET_REASON}
+
+    for root in dict.fromkeys(tmp_roots()):
         try:
             names = sorted(os.listdir(root))
         except OSError:
             continue
-        for name in ctx.items(names):
-            if tmp_known_name(name):
-                yield tmp_entry(ctx, os.path.join(root, name), measured)
+        yield from entries(root, names)
     clones = tmp_clone_roots()
-    lines = command_lines() if clones else None
+    lines = command_lines() if clones and (sweep is None or sweep.ready()) else None
     for root in clones:
         try:
             names = sorted(os.listdir(root)) if not os.path.islink(root) else []
         except OSError:
             continue
-        for name in ctx.items(names):
-            yield tmp_entry(ctx, os.path.join(root, name), measured, clone=True, lines=lines)
+        yield from entries(root, names, clone=True, lines=lines)
 
 
 def apply_tmp(ctx, item):
@@ -2142,9 +2181,23 @@ def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
     def item(name, action, reason=None, **kw):
         return add({"name": name, "action": action, "reason": reason, **kw})
 
+    if not ctx.ready():
+        return {"items": items}
+    cands, open_skipped = plan_session_gzip(ctx)
+    item("pi session gzip", "run" if cands else "skip", None if cands else "nothing old enough",
+         files=cands, note=f"{open_skipped} open files skipped" if open_skipped else None)
     if include_tmp:
-        for entry in iter_tmp(ctx):
+        sweep = ctx.tmp_sweep = TmpApplySweep(ctx) if consume else None
+        for entry in iter_tmp(ctx, sweep):
+            if sweep is not None:
+                if entry["action"] == "run" and not sweep.ready():
+                    entry.update(action="skip", reason=TMP_APPLY_BUDGET_REASON)
+                if entry["action"] == "skip" and entry["reason"] != TMP_APPLY_BUDGET_REASON:
+                    sweep.record(entry)
             add(entry)
+            if sweep is not None and entry["action"] == "run" and "result" not in entry:
+                # The scheduled step deadline can run out before apply_caches reaches this item.
+                entry.update(action="skip", reason=TMP_APPLY_BUDGET_REASON)
 
     if not ctx.ready():
         return {"items": items}
@@ -2202,11 +2255,7 @@ def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
             item(f"{tool} cache", "run", cmd=cmd)
         else:
             item(f"{tool} cache", "skip", f"{tool} not on PATH")
-    # d. sessions
-    cands, open_skipped = plan_session_gzip(ctx)
-    item("pi session gzip", "run" if cands else "skip", None if cands else "nothing old enough",
-         files=cands, note=f"{open_skipped} open files skipped" if open_skipped else None)
-    # d2. .ai-work artifacts and ~/.net extraction folders
+    # d. .ai-work artifacts and ~/.net extraction folders
     for entry in (plan_artifacts(ctx, checkouts), plan_dotnet_extractions(ctx)):
         add(entry)
     if not ctx.ready():
@@ -2614,6 +2663,16 @@ def apply_caches(ctx: Ctx, plan):
     protect_cache_items(plan["items"])
     ctx.snap = take_snapshot()  # refreshed open-file view, used below
     for it in ctx.items(plan["items"]):
+        if "tmp_path" in it:
+            if ctx.tmp_sweep is None:
+                ctx.tmp_sweep = TmpApplySweep(ctx)
+            if it["action"] == "run":
+                if not ctx.tmp_sweep.ready():
+                    it.update(action="skip", reason=TMP_APPLY_BUDGET_REASON)
+                    continue
+                apply_tmp(ctx, it)
+            ctx.tmp_sweep.record(it)
+            continue
         if it["action"] != "run":
             continue
         n = it["name"]
@@ -2622,9 +2681,7 @@ def apply_caches(ctx: Ctx, plan):
             if busy:
                 it.update(action="skip", reason="running: " + ",".join(busy))
                 continue
-        if "tmp_path" in it:
-            apply_tmp(ctx, it)
-        elif "cmd" in it:
+        if "cmd" in it:
             reason = cache_retention(it)
             if reason:
                 it.update(action="skip", reason=reason)
@@ -2692,9 +2749,13 @@ def caches_failures(plan) -> int:
 
 def render_caches(plan, apply, out):
     rows = []
+    remaining = plan.get("tmp_remaining")
+    if remaining:
+        rows.append([f"tmp: {remaining} entries remain", "skip", TMP_APPLY_BUDGET_REASON])
     for it in plan["items"]:
         if it["action"] == "skip":
-            rows.append([it["name"], "skip", it["reason"] or ""])
+            if it["reason"] != TMP_APPLY_BUDGET_REASON:
+                rows.append([it["name"], "skip", it["reason"] or ""])
             continue
         r = it.get("result")
         if "tmp_path" in it:
@@ -2729,10 +2790,14 @@ def render_caches(plan, apply, out):
 
 def caches_summary_lines(plan, apply):
     L = []
+    remaining = plan.get("tmp_remaining")
+    if remaining:
+        L.append(f"caches/tmp: {remaining} entries remain ({TMP_APPLY_BUDGET_REASON})")
     for it in plan["items"]:
         r = it.get("result")
         if it["action"] == "skip":
-            L.append(f"caches/{it['name']}: skipped ({it['reason']})")
+            if it["reason"] != TMP_APPLY_BUDGET_REASON:
+                L.append(f"caches/{it['name']}: skipped ({it['reason']})")
         elif isinstance(r, dict):
             L.append(f"caches/{it['name']}: " + ", ".join(f"{k}={v}" for k, v in r.items() if k != "first_error"))
         else:
@@ -3428,8 +3493,9 @@ def parse_args(argv):
     ap.error = lambda msg: (ap.print_usage(sys.stderr), print(f"pi-cleanup: error: {msg}", file=sys.stderr),
                             sys.exit(1))  # exit 2 is reserved for "partial"
     ap.add_argument("--apply", action="store_true", help="execute (default is a dry run)")
-    ap.add_argument("--budget", type=budget_seconds, default=180, metavar="SECONDS",
-                    help="overall dry-run budget (default 180 seconds; 0 unlimited; ignored by --apply)")
+    ap.add_argument("--budget", type=budget_seconds, metavar="SECONDS",
+                    help=f"overall dry-run budget (default 180 seconds), or tmp sweep budget in --apply "
+                         f"(default {TMP_APPLY_SECONDS} seconds); 0 removes this limit")
     ap.add_argument("--only", default=",".join(STEPS_ALL), help="comma list of " + ",".join(STEPS_ALL))
     ap.add_argument("--idle-days", type=nonneg_float, default=None)
     ap.add_argument("--worktree-min-idle-days", type=nonneg_float, default=1)
@@ -3460,6 +3526,8 @@ def parse_args(argv):
         ap.add_argument(f"--{step}-step-seconds", type=budget_seconds, default=seconds,
                         help=f"dry-run/scheduled {step} deadline (default {seconds} seconds)")
     a = ap.parse_args(argv)
+    a.tmp_apply_seconds = TMP_APPLY_SECONDS if a.budget is None else a.budget
+    a.budget = 180 if a.budget is None else a.budget
     steps = [s.strip() for s in a.only.split(",") if s.strip()]
     bad = [s for s in steps if s not in STEPS_ALL]
     if bad or not steps:
@@ -3801,6 +3869,9 @@ def main(argv=None):
         if docker_plan is not None:
             rep["steps"]["docker"] = docker_plan
         if caches_plan is not None:
+            remaining = sum(it.get("reason") == TMP_APPLY_BUDGET_REASON for it in caches_plan["items"])
+            if remaining:
+                caches_plan["tmp_remaining"] = remaining
             rep["steps"]["caches"] = caches_plan
         if handoffs_plan is not None:
             rep["steps"]["handoffs"] = handoffs_plan
