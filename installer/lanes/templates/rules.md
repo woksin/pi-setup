@@ -40,6 +40,7 @@ Write the parent handoff at 150k context tokens and reset by 220k; 400k is a har
 <!-- Fill in: required reviews and gates. -->
 
 ## Models and agent choices
+Lane sessions run Claude Sonnet 5.5 medium by default. Opus 5.5 medium is reserved for the coordinator and repo orchestrators, and for a lane whose brief names a hard reason (open design question, hard concurrency/bug judgement); drop back to Sonnet when the hard part is done. `lanes start` launches lanes on `launch.laneModel` (default `anthropic/claude-sonnet-5-5`) and the coordinator on `launch.coordinatorModel` (default `anthropic/claude-opus-5-5`); a hard-reason lane sets `model` in lanes.json, or the coordinator switches it with `/model anthropic/claude-opus-5-5` and back to `/model anthropic/claude-sonnet-5-5` afterwards.
 <!-- Fill in: approved models and delegation choices. -->
 
 ## Repository notes

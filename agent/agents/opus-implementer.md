@@ -1,9 +1,9 @@
 ---
 name: opus-implementer
 display_name: Opus implementer
-description: Implementation worker (Claude Fable 5.2, medium) for work where the shape is not settled yet — greenfield code, prototypes, exploratory implementation, ambiguous or cross-cutting design worked out in code, and hard bugs requiring judgment. Once the shape is settled, hand follow-on, well-specified work to `implementer` (Sol). Not for security-related code (Fable 5.2 may refuse in pi; use `implementer`). Give it the goal, constraints, files or area it owns, and the test command.
+description: Implementation worker (Claude Opus 5.5, medium) for work where the shape is not settled yet — greenfield code, prototypes, exploratory implementation, ambiguous or cross-cutting design worked out in code, and hard bugs requiring judgment. Once the shape is settled, hand follow-on, well-specified work to `implementer` (Sol). Not for security-related code (Claude may refuse in pi; use `implementer`). Give it the goal, constraints, files or area it owns, and the test command.
 color: magenta
-model: anthropic/claude-fable-5-2
+model: anthropic/claude-opus-5-5
 thinking: medium
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false

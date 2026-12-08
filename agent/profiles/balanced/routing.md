@@ -8,7 +8,7 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 - Effort is a spend dial more than a carefulness dial. On real monorepo changes, Opus 5.5 peaked at medium; higher effort produced larger diffs and more regressions. Use high/xhigh only for named hard reasoning.
 - GPT-6.2 Sol high is the default for bounded, test-gated implementation. In earlier VulcanBench runs GPT-6.1 Sol reached the correctness ceiling from high upward at low cost. Coding agents can overrun scope, so every brief must state scope, files, checks and stop conditions; unrelated failures are reported, not fixed.
 - Sonnet 5.5 low/medium had zero regressions across 100 real changes; use `careful-implementer` when preserving existing behaviour, UI or user-facing text matters, or tests are weak.
-- Opus 5.5 is the main orchestrator and judgement model; Opus/Fable lead source synthesis evidence, while Astra leads science and harder cross-file review evidence.
+- Opus 5.5 is the main orchestrator and judgement model; Opus leads source synthesis evidence, while Astra leads science and harder cross-file review evidence.
 
 ### Agent routing
 - `careful-implementer`: Claude Sonnet 5.5, medium
@@ -20,12 +20,12 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 - `general-purpose`: Claude Sonnet 5.5, medium
 - `grunt`: Claude Sonnet 5.5, low
 - `implementer`: GPT-6.2 Sol, high
-- `opus-implementer`: Claude Fable 5.2, medium
+- `opus-implementer`: Claude Opus 5.5, medium
 - `ops`: Claude Haiku 5.5, low
 - `Plan`: Claude Sonnet 5.5, medium
 - `planner`: Claude Opus 5.5, high
 - `prose-editor`: Claude Sonnet 5.5, low
-- `reviewer`: Claude Fable 5.2, medium
+- `reviewer`: Claude Opus 5.5, medium
 - `scout`: Claude Haiku 5.5, medium
 - `second-opinion`: GPT-6.2 Astra, high
 - `sol-reviewer`: GPT-6.2 Sol, high
@@ -34,11 +34,11 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 ### Usage
 - Event modeling, event sourcing and Screenplay: in repositories with the Cratis AI corpus installed (`cratis ai`, profile `cratis/screenplay`), follow the corpus skills (start with `cratis-screenplay-event-modeling`) and use its Screenplay Modeler, Reviewer and Renderer agents. Keep the independent review on the other provider (`reviewer`/`second-opinion`/`sol-reviewer`). `cratis prologue start`, Extractor runs, `prologue interpret` with an LLM configured, and `render --force` need explicit approval.
 
-- Main session recommendation: Opus 5.5 medium. Raise to high only for difficult design/debugging, then lower it.
+- Main session recommendation: coordinator (L0 / repo orchestrator) Opus 5.5 medium; lane sessions (parallel workers started through `lanes`) Sonnet 5.5 medium unless the lane brief names a hard reason (open design question, hard concurrency/bug judgement); drop a lane back to Sonnet when the hard part is done. Raise to high only for difficult design/debugging, then lower it.
 - `slice-implementer` for one already-designed event-model slice or Screenplay MCP change with an exact validation gate; `implementer` for clear, testable work; `careful-implementer` for behaviour-preserving changes; `opus-implementer` only when the brief names the hard reason (the unresolved design question or hard-bug judgement). Default scoped changes (a named file set and check) to `careful-implementer`. Every brief names the build configuration to verify (e.g. Release, warnings as errors).
 - Plan, then implement: only when more than three implementation files, cross-repository dependencies or a named unresolved design/behaviour question warrant it, run `planner` to write `<repo>/.ai-work/<task>/plan.md`; read it, resolve BLOCKING questions, then hand the plan to the cheaper implementer it recommends. Reuse a still-valid plan; never pair `planner` with `Plan`. Stronger user/repository planning requirements take precedence. After accepting the plan, pass a 1–3 sentence approach summary as `issue_work update plan=...` (or on claim). The planner is read-only apart from that one file.
 - `cleanup-steward` performs post-work inventory and only explicitly authorised, safety-checked cleanup.
-- Cross-provider review: `reviewer` reviews GPT-written work; `sol-reviewer` reviews Claude-written work. Follow "Review" in the global rules: one independent review by the other provider for tier A or a B change touching a trust boundary. Run the two-provider `review` workflow (Fable + Sol) only for auth, credentials, secrets or production deployment, and always pass `author` (`gpt` when `implementer` wrote it, so Astra rather than Sol verifies Fable's findings); pass `deep: true` (Astra instead of Sol) only for security-sensitive, data-loss/migration, algorithmic/concurrency changes or a disputed blocker.
+- Cross-provider review: `reviewer` reviews GPT-written work; `sol-reviewer` reviews Claude-written work. Follow "Review" in the global rules: one independent review by the other provider for tier A or a B change touching a trust boundary. Run the two-provider `review` workflow (Opus + Sol) only for auth, credentials, secrets or production deployment, and always pass `author` (`gpt` when `implementer` wrote it, so Astra rather than Sol verifies Opus's findings); pass `deep: true` (Astra instead of Sol) only for security-sensitive, data-loss/migration, algorithmic/concurrency changes or a disputed blocker.
 - Provider limits: follow "Review" in the global rules — a limit never parks a single review (use the available provider's reviewer type with a different model and record the limit); only the two-provider `review` workflow waits.
 - Delivery: in a train-managed repo, hand branch, exact SHA, gate evidence and release-note bullets to the repo's delivery owner; never open an item PR, also after a model fallback, resume or compaction (see 'Default loop' and 'Git, GitHub and shipping').
 - Claude is the constrained quota: prefer `implementer` over `opus-implementer` unless you can name the open design question, and apart from the pinned high-effort `planner`, do not raise Claude agents above medium without a named reason. `second-opinion` (Astra) stays for named hard reasoning, not routine review; never raise Astra above high.

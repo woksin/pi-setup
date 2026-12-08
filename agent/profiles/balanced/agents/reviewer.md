@@ -1,9 +1,9 @@
 ---
 name: reviewer
 display_name: Reviewer
-description: Read-only reviewer (Claude Fable 5.2, medium). Use it to review work produced by GPT models (implementer, second-opinion) — code, documents, analyses, plans — so a different provider checks it. Also a careful reader for analysis of source data. For a routine check of one slice or small diff, prefer sol-reviewer; before merge, use the review workflow. Cannot edit files.
+description: Read-only reviewer (Claude Opus 5.5, medium). Use it to review work produced by GPT models (implementer, second-opinion) — code, documents, analyses, plans — so a different provider checks it. Also a careful reader for analysis of source data. For a routine check of one slice or small diff, prefer sol-reviewer; before merge, use the review workflow. Cannot edit files.
 color: orange
-model: anthropic/claude-fable-5-2
+model: anthropic/claude-opus-5-5
 thinking: medium
 tools: read, bash, grep, find, ls
 extensions: [kill-guard, cratis-cli-guard, exact-model-guard, model-provenance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask]

@@ -10,7 +10,7 @@ export interface Lane {
   id: string; repo?: string; orchestrates?: string[]; issue?: number; goal?: string; group: string | null;
   role?: "lane" | "repo-orch" | "sub-orch"; parent?: string; retired?: boolean; stateFile?: string;
   closed?: { reason: string; by: string; at: string };
-  worktree: string; cwd?: string; branch?: string; prompt: string; [key: string]: unknown;
+  worktree: string; cwd?: string; branch?: string; prompt: string; model?: string; [key: string]: unknown;
 }
 export interface Retention {
   mode: "keep" | "archive" | "delete"; maxAgeDays: number; archiveDir?: string;
@@ -21,7 +21,7 @@ export interface Config {
   coordinator: { id: string; cwd: string; prompt: string; maxRunning: number; [key: string]: unknown };
   messages: { dir: string; broadcast: string; ackMinutes?: number; ackLookbackHours?: number; retention?: Retention; [key: string]: unknown };
   terminal: { backend: string; [key: string]: unknown };
-  launch: { wrapper: string; preapproveMcp: boolean; approveProjectTrust?: boolean; unsetEnv: string[]; [key: string]: unknown };
+  launch: { wrapper: string; preapproveMcp: boolean; approveProjectTrust?: boolean; coordinatorModel?: string; laneModel?: string; unsetEnv: string[]; [key: string]: unknown };
   idle?: { minutes: number };
   github?: { repos: string[]; author: string; excludeLabels: string[] };
   lanes: Lane[]; [key: string]: unknown;
@@ -83,6 +83,8 @@ export function validate(value: unknown, root = process.cwd(), home = homedir())
   require(c.launch && text(c.launch.wrapper), "launch.wrapper");
   require(typeof c.launch.preapproveMcp === "boolean", "launch.preapproveMcp");
   require(c.launch.approveProjectTrust === undefined || typeof c.launch.approveProjectTrust === "boolean", "launch.approveProjectTrust");
+  require(c.launch.coordinatorModel === undefined || text(c.launch.coordinatorModel), "launch.coordinatorModel");
+  require(c.launch.laneModel === undefined || text(c.launch.laneModel), "launch.laneModel");
   require(Array.isArray(c.launch.unsetEnv) && c.launch.unsetEnv.every((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s)), "launch.unsetEnv");
   if (c.idle !== undefined) require(c.idle && Number.isInteger(c.idle.minutes) && c.idle.minutes > 0, "idle.minutes");
   if (c.github !== undefined) {
@@ -103,6 +105,7 @@ export function validate(value: unknown, root = process.cwd(), home = homedir())
     require(lane.group === null || (typeof lane.group === "string" && validId(lane.group) && !["ALL", c.messages.broadcast].includes(lane.group)), `${key}.group`);
     require(lane.issue === undefined || (Number.isInteger(lane.issue) && lane.issue > 0), `${key}.issue`);
     require(lane.goal === undefined || text(lane.goal), `${key}.goal`);
+    require(lane.model === undefined || text(lane.model), `${key}.model`);
     validateHierarchyFields(lane, c, key);
   }
   validateHierarchy(c, root, home);

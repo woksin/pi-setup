@@ -8,7 +8,7 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 - Effort is a spend dial more than a carefulness dial. On real monorepo changes, Opus 5.5 peaked at medium; higher effort produced larger diffs and more regressions. Use high/xhigh only for named hard reasoning.
 - GPT-6.2 Sol high is the default for bounded, test-gated implementation. In earlier VulcanBench runs GPT-6.1 Sol reached the correctness ceiling from high upward at low cost. It has weak scope discipline, so every brief must state scope, files, checks and stop conditions; unrelated failures are reported, not fixed.
 - Sonnet 5.5 low/medium had zero regressions across 100 real changes; use `careful-implementer` when preserving existing behaviour, UI or user-facing text matters, or tests are weak.
-- Opus 5.5 is the main orchestrator and judgement model; Opus/Fable lead source synthesis evidence, while Astra leads science and harder cross-file review evidence.
+- Opus 5.5 is the main orchestrator and judgement model; Opus leads source synthesis evidence, while Astra leads science and harder cross-file review evidence.
 - Kimi K3 vendor results are strong, but independent evidence is mixed and local Pi behaviour is unverified; use it as capacity, not final authority.
 - GPT-6.1 Terra (released 2026-10-26) runs the bounded, high-volume roles (Explore, grunt, prose-editor, scout). On Artificial Analysis it scores 4–6 points below Sol (Coding Agent Index 48 vs 54) at about 44% lower cost per task. It cuts its hallucination rate from 88% to 38%, and the ChatGPT/Codex allowance covers substantially more Terra work than Sol work. OpenAI keeps Sol and Astra for the hardest coding, so implementers, reviewers and planners stay on Sol, Astra and Opus.
 

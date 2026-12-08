@@ -28,25 +28,43 @@ test("approves lanes-created worktree when opted in", async () => {
 });
 test("default off keeps prompt and prints hint", async () => {
   const r = await launch(() => {}, false);
-  assert.deepEqual(r.args, [prompt(r.args)]); assert.ok(r.out.some(l => /launch\.approveProjectTrust/.test(l)));
+  assert.ok(!r.args.includes("--approve")); assert.ok(r.out.some(l => /launch\.approveProjectTrust/.test(l)));
 });
 test("coordinator is never approved", async () => {
   const r = await launch(() => {}, true, "coordinator");
-  assert.deepEqual(r.args, [prompt(r.args)]);
+  assert.ok(!r.args.includes("--approve"));
 });
 test("custom cwd lane is not approved", async () => {
   const r = await launch((c, _x, wt) => { c.lanes[0].cwd = wt; }, true);
-  assert.deepEqual(r.args, [prompt(r.args)]);
+  assert.ok(!r.args.includes("--approve"));
 });
 test("symlinked worktree escaping worktreesDir is not approved", async () => {
   const r = await launch((c, ctx, wt) => {
     const outside = join(ctx.home, "outside"); mkdirSync(outside); const link = join(ctx.home, ".worktrees", "link");
     symlinkSync(outside, link); c.lanes[0].worktree = "link"; void wt;
   }, true);
-  assert.deepEqual(r.args, [prompt(r.args)]);
+  assert.ok(!r.args.includes("--approve"));
 });
 test("validate rejects non-boolean approveProjectTrust and accepts absent", () => {
   const c = defaults("/tmp/x", "/tmp"); (c.launch as Record<string, unknown>).approveProjectTrust = "yes";
   assert.throws(() => validate(c), /approveProjectTrust/);
   delete c.launch.approveProjectTrust; validate(c);
+});
+
+const modelOf = (args: string[]) => args[args.indexOf("--model") + 1];
+test("launch passes opus to the coordinator and sonnet to lanes by default", async () => {
+  assert.equal(modelOf((await launch(() => {}, false, "coordinator")).args), "anthropic/claude-opus-5-5");
+  assert.equal(modelOf((await launch(() => {}, false)).args), "anthropic/claude-sonnet-5-5");
+});
+test("launch model comes from lane.model, then launch.laneModel / launch.coordinatorModel", async () => {
+  const set = (c: Config) => { c.launch.laneModel = "x/lane"; c.launch.coordinatorModel = "x/coord"; };
+  assert.equal(modelOf((await launch(set, false)).args), "x/lane");
+  assert.equal(modelOf((await launch(set, false, "coordinator")).args), "x/coord");
+  assert.equal(modelOf((await launch(c => { set(c); c.lanes[0].model = "anthropic/claude-opus-5-5"; }, false)).args), "anthropic/claude-opus-5-5");
+});
+test("validate rejects empty or non-string model options", () => {
+  for (const mutate of [(c: Config) => { c.launch.laneModel = ""; }, (c: Config) => { (c.launch as Record<string, unknown>).coordinatorModel = 5; }, (c: Config) => { c.lanes.push({ id: "L1", repo: "o/r", group: null, worktree: "w", branch: "b", prompt: "p", model: "" } as Lane); }]) {
+    const c = defaults("/tmp/x", "/tmp"); mutate(c);
+    assert.throws(() => validate(c), /[mM]odel/);
+  }
 });

@@ -189,9 +189,9 @@ test("expansion is decided once: a record that later vanishes cannot turn a refu
 test("overrideNotice discloses only parameters the agent file outranked", () => {
   const cases: Array<[Parameters<typeof overrideNotice>[0], string | undefined]> = [
     [undefined, undefined],
-    [{ modelId: "claude-fable-5-2", thinking: "medium" }, undefined],
-    [{ modelId: "claude-fable-5-2", thinking: "medium", requestedModel: "anthropic/claude-opus-5-5", requestedThinking: "xhigh" },
-      'Note: model "anthropic/claude-opus-5-5" ignored, runs on claude-fable-5-2; thinking "xhigh" ignored, runs at medium (the agent type pins it).'],
+    [{ modelId: "claude-sonnet-5-5", thinking: "medium" }, undefined],
+    [{ modelId: "claude-sonnet-5-5", thinking: "medium", requestedModel: "anthropic/claude-opus-5-5", requestedThinking: "xhigh" },
+      'Note: model "anthropic/claude-opus-5-5" ignored, runs on claude-sonnet-5-5; thinking "xhigh" ignored, runs at medium (the agent type pins it).'],
     [{ modelId: "gpt-6.2-sol", thinking: "high", requestedThinking: "low" }, 'Note: thinking "low" ignored, runs at high (the agent type pins it).'],
     [{ thinking: "high", requestedThinking: "high" }, undefined],
   ];

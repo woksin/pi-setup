@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 3ed56c5a327ca67f33fb547a34e8c6ef2d8ac5d46397eb33e7bd64c20333af90
+// pi-setup-source-sha256: 1d19d2c9d19d7c6a50b9ccd6ddc6d7e62b1da3f820951a8f149e39b3f204c38b
 
 // src/lanes/cli.ts
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -225,6 +225,8 @@ function validate(value, root = process.cwd(), home = homedir2()) {
   require2(c.launch && text2(c.launch.wrapper), "launch.wrapper");
   require2(typeof c.launch.preapproveMcp === "boolean", "launch.preapproveMcp");
   require2(c.launch.approveProjectTrust === void 0 || typeof c.launch.approveProjectTrust === "boolean", "launch.approveProjectTrust");
+  require2(c.launch.coordinatorModel === void 0 || text2(c.launch.coordinatorModel), "launch.coordinatorModel");
+  require2(c.launch.laneModel === void 0 || text2(c.launch.laneModel), "launch.laneModel");
   require2(Array.isArray(c.launch.unsetEnv) && c.launch.unsetEnv.every((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s)), "launch.unsetEnv");
   if (c.idle !== void 0) require2(c.idle && Number.isInteger(c.idle.minutes) && c.idle.minutes > 0, "idle.minutes");
   if (c.github !== void 0) {
@@ -245,6 +247,7 @@ function validate(value, root = process.cwd(), home = homedir2()) {
     require2(lane.group === null || typeof lane.group === "string" && validId(lane.group) && !["ALL", c.messages.broadcast].includes(lane.group), `${key}.group`);
     require2(lane.issue === void 0 || Number.isInteger(lane.issue) && lane.issue > 0, `${key}.issue`);
     require2(lane.goal === void 0 || text2(lane.goal), `${key}.goal`);
+    require2(lane.model === void 0 || text2(lane.model), `${key}.model`);
     validateHierarchyFields(lane, c, key);
   }
   validateHierarchy(c, root, home);
@@ -4427,6 +4430,8 @@ function nativeSpawn(exe, args, options) {
     child.kill(signal);
   } };
 }
+var DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-5";
+var DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-5";
 async function run(id, opts, c, root, ctx, beforeLaunch) {
   const target = laneTarget(id, c, root, ctx);
   if (target.lane?.retired) throw new Error(`lane ${id} is retired; add a fresh lane instead`);
@@ -4455,7 +4460,8 @@ async function run(id, opts, c, root, ctx, beforeLaunch) {
   if (approve) ctx.out(`project trust approved for ${target.cwd} (launch.approveProjectTrust)`);
   else if (!target.coordinator && !c.launch.approveProjectTrust && hasProjectFiles(target.cwd))
     ctx.out("pi will ask for project trust; set launch.approveProjectTrust to true in lanes.json to approve lanes-created worktrees");
-  const piArgs = approve ? ["--approve", `@${prompt}`] : [`@${prompt}`];
+  const model = target.coordinator ? c.launch.coordinatorModel ?? DEFAULT_COORDINATOR_MODEL : target.lane?.model ?? c.launch.laneModel ?? DEFAULT_LANE_MODEL;
+  const piArgs = [...approve ? ["--approve"] : [], "--model", model, `@${prompt}`];
   let child;
   try {
     child = (ctx.spawnInherited ?? nativeSpawn)(wrapper, piArgs, { cwd: target.cwd, env });

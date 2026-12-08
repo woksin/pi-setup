@@ -7,7 +7,7 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 ### Evidence-based defaults (October 2026)
 - Effort is a spend dial more than a carefulness dial. On real monorepo changes, Opus 5.5 peaked at medium; higher effort produced larger diffs and more regressions. Use high/xhigh only for named hard reasoning.
 - Sonnet 5.5 low/medium had zero regressions across 100 real changes; it is the default worker for bounded, test-gated implementation. Every brief must state scope, files, checks and stop conditions; use `careful-implementer` when preserving existing behaviour, UI or user-facing text matters, or tests are weak.
-- Opus 5.5 is the main orchestrator and judgement model; Opus/Fable lead source synthesis evidence.
+- Opus 5.5 is the main orchestrator and judgement model; Opus leads source synthesis evidence.
 
 ### Agent routing
 - `careful-implementer`: Claude Sonnet 5.5, medium
