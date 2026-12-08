@@ -14,6 +14,8 @@
  * verification. Skip only if at least one definition is visible and all of them inherit extensions; otherwise
  * fail closed if the pin cannot be verified. The loader reads current files, not a spawn-time snapshot: edits
  * before the first lookup can change the verdict, and anyone who can edit agent files already controls routing.
+ * Known gap: a nested spawn selects from its parent's config directory, which can be a fourth directory (a
+ * worktree-isolated parent); only diverging same-name definitions across those copies are affected.
  * The process root (the interactive or headless main session, which auto-loads every extension) is untouched.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -96,7 +98,7 @@ export function verdict(
 	const candidates = visible.filter((agent) => listsGuard(agent.extensions));
 	if (!candidates.length) {
 		if (visible.length && visible.every((agent) => inheritsExtensions(agent.extensions))) return { kind: "skip" };
-		return { kind: "stop", text: `exact-model-guard: no definition of "${name}" visible from this or the main session's directory lists exact-model-guard, so the spawned agent's pinned model cannot be verified; stopped before calling ${actual}.` };
+		return { kind: "stop", text: `exact-model-guard: no definition of "${name}" visible from this session's, the main session's or the process directory lists exact-model-guard, so the spawned agent's pinned model cannot be verified; stopped before calling ${actual}.` };
 	}
 	const mismatch = candidates.find((agent) => agent.model !== actual);
 	if (!mismatch) return { kind: "ok" };
