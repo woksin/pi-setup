@@ -291,11 +291,12 @@ and `disk.cleanup_trigger_gib: 40` (see the example). Below 40 GiB, suggest a
 start no new heavy phase or worktree. `dev-doctor --only disk` is suggest-only.
 `pi-cleanup --if-free-below config` uses the configured cleanup trigger;
 the numeric form is unchanged. Use it for an extra low-disk job; the daily launchd template runs unconditionally.
-`pi-cleanup --only bins` (also scheduled) plans bin-only cleanup below
-`disk.bin_sweep_below_gib` (50 GiB); `--apply` deletes eligible bins, never obj.
-Open build files, running phase cwds, writes within 60 min or tracked bin files
+`pi-cleanup --only bins` (also scheduled) plans idle-bin cleanup below
+`disk.bin_sweep_below_gib` (50 GiB); `--apply` deletes eligible bins. It keeps
+`obj` unless `disk.bin_sweep_include_obj` is `true`.
+Open build files, running phase cwds, writes within 60 min or tracked artifacts
 keep the worktree; unknown probes fail closed. Each worktree logs a reason and
-bytes freed. Doctor's disk check samples a bounded reclaimable-bin estimate.
+bytes freed. Doctor's disk check samples a bounded estimate.
 `pi-cleanup --only handoffs` (also scheduled) deletes context-budget handoffs in
 `.ai-work/handoffs` older than `--handoff-age-days` (14), always keeping the newest
 `--handoff-keep-newest` (3) per session, live sessions, relaunch markers, lane/`keep/`

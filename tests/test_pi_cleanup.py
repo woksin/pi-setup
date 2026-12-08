@@ -51,6 +51,9 @@ class CleanupConfigTests(unittest.TestCase):
 class BinSweepScenarios(CleanupConfigTests):
     def setUp(self):
         super().setUp()
+        retain_env = patch.dict(os.environ, PI_RETAIN_DIR=str(self.home / 'retain'))
+        retain_env.start()
+        self.addCleanup(retain_env.stop)
         self.root = self.home / 'repos/worktree'
         self.bin = self.root / 'Source/App/bin'
         self.bin.mkdir(parents=True)
@@ -93,6 +96,66 @@ class BinSweepScenarios(CleanupConfigTests):
         self.assertEqual(row['bytes_freed'], len(b'package copy'))
         self.assertFalse(self.bin.exists())
         self.assertEqual(self.obj.read_text(), 'incremental state')
+
+    def enable_obj_sweep(self, idle=True):
+        self.config.write_text(json.dumps({'disk': {'bin_sweep_include_obj': True}}))
+        if idle:
+            os.utime(self.obj, (time.time() - 7200,) * 2)
+
+    def test_opt_in_counts_and_removes_idle_bin_and_obj(self):
+        self.enable_obj_sweep()
+        size = self.output.stat().st_size + self.obj.stat().st_size
+        row = self.sweep(False)
+        self.assertEqual((row['action'], row['bytes']), ('planned', size))
+        self.assertTrue(self.output.exists() and self.obj.exists())
+        row = self.sweep()
+        self.assertEqual((row['action'], row['bytes_freed']), ('cleared', size))
+        self.assertFalse(self.bin.exists() or self.obj.parent.exists())
+
+    def test_opt_in_removes_obj_even_without_bin(self):
+        self.enable_obj_sweep()
+        self.output.unlink()
+        self.bin.rmdir()
+        size = self.obj.stat().st_size
+        row = self.sweep()
+        self.assertEqual((row['action'], row['bytes_freed']), ('cleared', size))
+        self.assertFalse(self.obj.parent.exists())
+
+    def test_recent_obj_write_keeps_bin_and_obj(self):
+        self.enable_obj_sweep(idle=False)
+        row = self.sweep()
+        self.assertEqual((row['action'], row['bytes_freed']), ('skipped', 0))
+        self.assertTrue(self.output.exists() and self.obj.exists())
+
+    def test_non_boolean_obj_opt_in_keeps_obj(self):
+        for value in ('yes', 1):
+            with self.subTest(value=value):
+                self.config.write_text(json.dumps({'disk': {'bin_sweep_include_obj': value}}))
+                row = self.sweep(False)
+                self.assertEqual((row['action'], row['bytes']), ('planned', self.output.stat().st_size))
+        self.assertEqual(self.sweep()['action'], 'cleared')
+        self.assertFalse(self.bin.exists())
+        self.assertTrue(self.obj.exists())
+
+    def test_opt_in_leaves_symlinked_obj_and_its_target(self):
+        self.enable_obj_sweep()
+        outside = self.home / 'outside'
+        self.obj.parent.rename(outside)
+        self.obj.parent.symlink_to(outside, target_is_directory=True)
+        row = self.sweep()
+        self.assertEqual((row['action'], row['bytes_freed']), ('cleared', len(b'package copy')))
+        self.assertFalse(self.bin.exists())
+        self.assertTrue(self.obj.parent.is_symlink() and (outside / self.obj.name).exists())
+
+    def test_opt_in_still_preserves_retained_obj(self):
+        self.enable_obj_sweep()
+        with contextlib.redirect_stdout(io.StringIO()):
+            retain = cleanup.BIN_SWEEP['RETAIN']['main']
+            self.assertEqual(retain(['add', str(self.obj), '--owner', 'test', '--reason', 'active']), 0)
+        row = self.sweep()
+        self.assertEqual((row['action'], row['bytes_freed']), ('cleared', len(b'package copy')))
+        self.assertFalse(self.bin.exists())
+        self.assertTrue(self.obj.exists())
 
     def second_bin(self, root, name='Other', content=b'other bin bytes!'):
         directory = root / 'Source' / name / 'bin'
@@ -197,18 +260,21 @@ class BinSweepScenarios(CleanupConfigTests):
         self.lsof = f'p12\ncpython\nn{self.obj}\n'
         self.assertEqual(self.sweep(False)['action'], 'planned')
 
-    def test_apply_rechecks_arbitrary_open_bin_files(self):
-        calls = []
-        def probe(cmd, timeout=10):
-            if cmd[0] == 'lsof':
-                calls.append(cmd)
-                if len(calls) > 1:
-                    return f'p12\ncpython\nn{self.output}\n'
-            return self.probe(cmd, timeout)
-        row = cleanup.BIN_SWEEP['sweep']([self.root], probe, True)[0]
-        self.assertEqual(row['action'], 'skipped')
-        self.assertIn('opened files in bin', row['reason'])
-        self.assertTrue(self.output.exists())
+    def test_open_artifacts_block_before_planning_and_apply(self):
+        self.enable_obj_sweep()
+        for path in (self.output, self.obj):
+            for initial in (True, False):
+                with self.subTest(path=path, initial=initial):
+                    calls = []
+                    def probe(cmd, timeout=10):
+                        if cmd[0] == 'lsof':
+                            calls.append(cmd)
+                            if initial or len(calls) > 1:
+                                return f'p12\ncpython\nn{path}\n'
+                        return self.probe(cmd, timeout)
+                    row = cleanup.BIN_SWEEP['sweep']([self.root], probe, True)[0]
+                    self.assertEqual((row['action'], row['bytes_freed']), ('skipped', 0))
+                    self.assertTrue(self.output.exists() and self.obj.exists())
 
     def test_orphan_group_is_a_running_phase_even_with_idle_line(self):
         self.phase = (f'pi-phase: unknown orphan pid=? cwd={self.root} elapsed=2s orphan-group\n'
@@ -240,9 +306,17 @@ class BinSweepScenarios(CleanupConfigTests):
         self.assertTrue(self.output.exists())
 
     def test_tracked_file_keeps_worktree(self):
-        subprocess.run(['git', '-C', str(self.root), 'add', str(self.output)], check=True, capture_output=True, env=self.genv)
-        self.assertIn('tracked files', self.sweep()['reason'])
-        self.assertTrue(self.output.exists())
+        self.enable_obj_sweep()
+        for path in (self.output, self.obj):
+            with self.subTest(path=path):
+                def git_index(*args):
+                    subprocess.run(['git', '-C', str(self.root), *args, str(path)],
+                                   check=True, capture_output=True, env=self.genv)
+                git_index('add')
+                row = self.sweep()
+                self.assertEqual((row['action'], row['bytes_freed']), ('skipped', 0))
+                self.assertTrue(self.output.exists() and self.obj.exists())
+                git_index('rm', '--cached')
 
     def test_probe_failures_keep_everything(self):
         for lsof, phase in ((None, self.phase), ('', None), ('', 'unknown'), ('n/path\n', self.phase)):

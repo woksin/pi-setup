@@ -34,7 +34,7 @@ Disk defaults in `dev-doctor.json`: `disk.build_floor_gib: 25`,
 `disk.cleanup_trigger_gib: 40`. Below 40 GiB suggest `pi-cleanup` (dry run);
 keep building down to 25 GiB, then start no new heavy phase/worktree.
 `pi-cleanup --if-free-below config` reads the cleanup trigger. Disk is suggest-only.
-- Below `disk.bin_sweep_below_gib` (50), `pi-cleanup --only bins` plans idle-bin removal; `--apply` deletes bins, never obj. Doctor samples reclaimable bins.
+- Below `disk.bin_sweep_below_gib` (50), `pi-cleanup --only bins` plans idle-bin removal; `--apply` deletes eligible bins and keeps `obj` unless `disk.bin_sweep_include_obj` is `true`. Doctor samples reclaimable space.
 - `dev-doctor --only package-cache-volume` diagnoses NuGet/pnpm/yarn volume copies. Explicit `--apply --only package-cache-volume` writes only the outside-checkout rsp; `--move-nuget` is separate and retains packages.old.
 - Measure bin size before/after the cache/rsp change and verify a build. In-place bin rewrites can alter hard-linked packages; restore the rsp backup to revert.
 ## Habits before tuning
