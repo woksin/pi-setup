@@ -2882,7 +2882,7 @@ def render_caches(plan, apply, out):
             rows.append([it["name"], (f"deleted {r['deleted']}, failed {r['failed']}" + (f", recovered {r['recovered']} trash dirs" if r.get('recovered') else "") if r else "would delete") if apply else "would delete", det])
         elif "reclaim" in it:
             det = f"{len(it['paths'])} entries, {human(it.get('size') or 0)}"
-            rows.append([it["name"], (f"deleted {r['deleted']}, skipped {r['skipped']}, failed {r['failed']}, freed {human(r['freed'])}"
+            rows.append([it["name"], (f"deleted {r['deleted']}, skipped {r['skipped']}, failed {r['failed']}, removed {human(r['freed'])} apparent"
                                       if r else "remove") if apply else "would remove", det])
         elif it["name"] == "pi session gzip":
             tot = sum(f["size"] for f in it["files"])
@@ -3124,12 +3124,17 @@ def build_summary_lines(rep):
         for row in rep["steps"]["bins"]["rows"]:
             action = keep_marker_action(row['action'], row['reason'])
             L.append(f"bins: {row['path']}: {action} ({row['reason']}); "
-                     f"eligible {human(row['bytes'])}, freed {human(row['bytes_freed'])}")
+                     f"eligible {human(row['bytes'])}, removed {human(row['bytes_freed'])} apparent")
     for f in rep["df"]:
         line = f"df {f['mount']}: free {human(f['before'])}"
         if rep["apply"] and f.get("after") is not None:
             line += f" -> {human(f['after'])} ({'+' if f['after'] >= f['before'] else '-'}{human(abs(f['after'] - f['before']))})"
         L.append(line)
+    if rep["df"]:
+        # du-style sizes count APFS clones and hard links once per path (#318): df is the real gain.
+        L.append("note: item sizes are apparent sizes and can overstate the gain (APFS clones, hard links); "
+                 "the df line is what was actually freed" if rep["apply"] else
+                 "note: item sizes are apparent sizes, an upper bound on what deleting frees (APFS clones, hard links)")
     for n in rep["notes"]:
         L.append(f"note: {n}")
     for e in rep["errors"]:
