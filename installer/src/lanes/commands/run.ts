@@ -19,6 +19,8 @@ function nativeSpawn(exe: string, args: string[], options: { cwd: string; env: R
   });
   return { pid: child.pid ?? 0, done, signal: signal => { child.kill(signal); } };
 }
+const DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-5";
+const DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-5";
 /** The only actual Pi launcher. The lease spans the wrapper, including all relaunches. */
 export async function run(id: string, opts: Record<string, string>, c: Config, root: string, ctx: LanesCtx, beforeLaunch?: () => Promise<void>): Promise<number> {
   const target = laneTarget(id, c, root, ctx);
@@ -43,7 +45,10 @@ export async function run(id: string, opts: Record<string, string>, c: Config, r
   if (approve) ctx.out(`project trust approved for ${target.cwd} (launch.approveProjectTrust)`);
   else if (!target.coordinator && !c.launch.approveProjectTrust && hasProjectFiles(target.cwd))
     ctx.out("pi will ask for project trust; set launch.approveProjectTrust to true in lanes.json to approve lanes-created worktrees");
-  const piArgs = approve ? ["--approve", `@${prompt}`] : [`@${prompt}`];
+  // Lanes do not run on Opus by default: the coordinator gets Opus, lanes Sonnet unless configured.
+  const model = target.coordinator ? c.launch.coordinatorModel ?? DEFAULT_COORDINATOR_MODEL
+    : target.lane?.model ?? c.launch.laneModel ?? DEFAULT_LANE_MODEL;
+  const piArgs = [...(approve ? ["--approve"] : []), "--model", model, `@${prompt}`];
   let child: InheritedChild;
   try { child = (ctx.spawnInherited ?? nativeSpawn)(wrapper, piArgs, { cwd: target.cwd, env }); }
   catch (e) { await lease.release(); throw e; }

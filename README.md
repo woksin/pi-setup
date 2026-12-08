@@ -237,6 +237,8 @@ MCP preapproval is off by default. The wizard asks before trusting project MCP s
 
 Project-trust approval is off by default and is a per-folder opt-in: `lanes init <new-dir> --approve-project-trust` (or `launch.approveProjectTrust: true` in `lanes.json`). When on, `lanes start`/`resume` pass `--approve` to pi, for that process only, in worktrees that `lanes add` created for a lane repository (never the coordinator, adopted lanes with a custom `cwd`, or other directories); `trust.json` is not modified. Trust boundary: pi then loads the worktree’s `.pi/settings.json`, `.pi/extensions`, project packages, `.pi/mcp.json` and `.agents/skills`, i.e. runs code from the checked-out branch with your OS permissions. Enable it only for repositories you control; a fork PR checkout is code execution. Saving a trust decision for the worktrees parent folder is broader than this, since it trusts every future directory under it. Existing folders keep false; with it off, lanes prints a hint when a worktree has project-local pi files.
 
+Lane models: `lanes start`/`resume` pass `--model` to pi. The coordinator uses `launch.coordinatorModel` (default `anthropic/claude-opus-5-5`); a lane uses its own `model`, else `launch.laneModel` (default `anthropic/claude-sonnet-5-5`). Set `model` on a lane in `lanes.json` only for a brief that names a hard reason (open design question, hard concurrency/bug judgement); all three are optional strings and the default keeps lanes off Opus.
+
 Lanes operations (use `--dir <folder>` outside the coordination folder):
 - `lanes idle-check [--minutes n]` reports running lanes that have gone silent.
 - `lanes nudge <ID|coordinator> <text>` sends one line only to a foreground pi session.
