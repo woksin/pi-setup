@@ -18,6 +18,7 @@ import { status } from "./commands/status.ts";
 import { who } from "./commands/who.ts";
 import { unacked } from "./commands/unacked.ts";
 import { register, unregister } from "./commands/register.ts";
+import { HANDOFF_FORMAT } from "./reap/context-format.ts";
 
 export const HELP = `Usage: lanes [--dir root] <command> [options]
   adopt [--messages dir] [--coordinator ID] [--exclude-tty ttysNNN ...] [--inventory file] [--role ID=role ...] [--orchestrates ID=owner/repo,owner/repo ...] [--write]
@@ -46,6 +47,7 @@ Ops exits: 0 fire/OK, 1 nothing/missing, 2 usage/I/O/gh failure.
 Send: 3 ownership refusal (with --issue); --force requires an explicit reason.
 Nudge: 0 sent, 3 not sent, 4 tab/pane not found or print.
 Terminal backends: auto, terminal-app, iterm, tmux, print. Auto falls back to print.
+Resume handoff format: ${HANDOFF_FORMAT}
 Reap work: an owned pi-phase run, a build/test descendant (dotnet/msbuild/vstest,
   node/npm/yarn/pnpm test/build, vitest/jest, python -m pytest/unittest, docker build,
   cargo or make), or >=50 ms descendant CPU over two samples ~1 second apart.

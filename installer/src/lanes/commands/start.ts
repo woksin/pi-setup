@@ -16,7 +16,8 @@ export async function start(id: string, opts: Record<string, string>, c: Config,
   const duplicate = (await runningPi(ctx)).find((p) => p.cwd === ctx.realpath(cwd));
   if (duplicate) throw new Error(`already running in ${cwd} (pid ${duplicate.pid}); not starting a second session`);
   if (!coordinator || !c.launch.preapproveMcp) await preapprove(ctx, cwd, c.launch.preapproveMcp);
-  const backend = detectBackend(opts.terminal || c.terminal.backend, ctx);
+  const requestedBackend = opts.terminal || c.terminal.backend;
+  const backend = detectBackend(requestedBackend, ctx);
   let wrapper = ctx.which(c.launch.wrapper);
   if (!wrapper) {
     wrapper = ctx.which("pi");
@@ -29,6 +30,11 @@ export async function start(id: string, opts: Record<string, string>, c: Config,
     catch (e) { ctx.err(`warning: message prune failed: ${(e as Error).message.replace(/\s+/g, " ")}`); }
   }
   const command = launchCommand(c, root, cwd, coordinator ? c.coordinator.id : id, prompt, wrapper, expand(c.messages.dir, c, root, ctx.home), ctx.launcher, opts);
+  if (backend === "print" && requestedBackend !== "print") {
+    ctx.err(`Terminal backend ${requestedBackend}: no supported backend available; nothing was launched. Run the printed command manually.`);
+    ctx.out(command);
+    return 1;
+  }
   return terminalBackend(backend).start(ctx, { id: coordinator ? c.coordinator.id : id, cwd, command });
 }
 

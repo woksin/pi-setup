@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 9a8052a39d55482f664a04760cc9e3f01b35f7866033d5cadb30f3580bac5f5f
+// pi-setup-source-sha256: d8a09120250212a002015ae3ed8e327c892700ee1d8d4fc515842ba1409e55c2
 
 // src/lanes/cli.ts
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -1671,7 +1671,12 @@ function terminalBackend(name) {
     let args;
     if (name === "terminal-app") {
       cmd = "osascript";
-      args = ["-e", `tell application "Terminal" to do script "${appleScriptTabCommand(command)}"`, "-e", 'tell application "Terminal" to activate'];
+      args = ["-e", `tell application "Terminal"
+set launchedTab to do script "${appleScriptTabCommand(command)}"
+if launchedTab is missing value then error "Terminal did not return a launched tab"
+activate
+end tell
+return "launched"`];
     } else if (name === "iterm") {
       cmd = "osascript";
       args = ["-e", `tell application "iTerm2"
@@ -1691,6 +1696,11 @@ end tell`];
     const result2 = await ctx.run(cmd, args, { timeoutMs: 3e4 });
     if (result2.code !== 0) {
       ctx.err(`${cmd} failed: ${result2.stderr.trim()}`);
+      ctx.out(command);
+      return 1;
+    }
+    if (name === "terminal-app" && result2.stdout.trim() !== "launched") {
+      ctx.err("terminal-app did not confirm launch. If no tab opened, run the printed command manually.");
       ctx.out(command);
       return 1;
     }
@@ -1778,6 +1788,8 @@ var HEADINGS = [
   "Open items",
   "Launch prompt"
 ];
+var HANDOFF_FORMAT = `Use nonempty Markdown sections: ${HEADINGS.map((heading) => `## ${heading}`).join(", ")}.
+Use a fenced JSON object (opening fence: \`\`\`json) under ## Snapshot.`;
 function sections(text2) {
   const matches = [...text2.matchAll(/^##\s+([^\r\n]+)\r?$/gm)];
   const result2 = /* @__PURE__ */ new Map();
@@ -1790,7 +1802,7 @@ function sections(text2) {
 }
 function snapshotSection(section) {
   const json = section?.match(/^```json\s*\n([\s\S]*?)\n```\s*$/)?.[1];
-  if (!json) throw new Error("lane handoff requires a JSON Snapshot section");
+  if (!json) throw new Error(`lane handoff requires a JSON Snapshot section. ${HANDOFF_FORMAT}`);
   const snapshot = JSON.parse(json);
   if (!validSnapshot(snapshot)) throw new Error("lane handoff Snapshot invalid");
   return snapshot;
@@ -1812,7 +1824,7 @@ function readContext(path) {
   const text2 = readFileSync8(path, "utf8");
   const parts = sections(text2);
   for (const heading of HEADINGS) {
-    if (!parts.get(heading.toLowerCase())) throw new Error(`lane handoff missing ${heading}`);
+    if (!parts.get(heading.toLowerCase())) throw new Error(`lane handoff missing ${heading}. ${HANDOFF_FORMAT}`);
   }
   return {
     text: text2,
@@ -4048,7 +4060,8 @@ async function start(id, opts, c, root, ctx) {
   const duplicate = (await runningPi(ctx)).find((p) => p.cwd === ctx.realpath(cwd));
   if (duplicate) throw new Error(`already running in ${cwd} (pid ${duplicate.pid}); not starting a second session`);
   if (!coordinator || !c.launch.preapproveMcp) await preapprove(ctx, cwd, c.launch.preapproveMcp);
-  const backend = detectBackend(opts.terminal || c.terminal.backend, ctx);
+  const requestedBackend = opts.terminal || c.terminal.backend;
+  const backend = detectBackend(requestedBackend, ctx);
   let wrapper = ctx.which(c.launch.wrapper);
   if (!wrapper) {
     wrapper = ctx.which("pi");
@@ -4066,6 +4079,11 @@ async function start(id, opts, c, root, ctx) {
     }
   }
   const command = launchCommand(c, root, cwd, coordinator ? c.coordinator.id : id, prompt, wrapper, expand(c.messages.dir, c, root, ctx.home), ctx.launcher, opts);
+  if (backend === "print" && requestedBackend !== "print") {
+    ctx.err(`Terminal backend ${requestedBackend}: no supported backend available; nothing was launched. Run the printed command manually.`);
+    ctx.out(command);
+    return 1;
+  }
   return terminalBackend(backend).start(ctx, { id: coordinator ? c.coordinator.id : id, cwd, command });
 }
 function rejectRetired(id, c) {
@@ -4190,12 +4208,14 @@ function below2(row, owner, rows) {
   }
   return false;
 }
+function maybeOwnedPi(pi, lease, all, rows) {
+  if (!pi.pi) return false;
+  if (pi.cwd === lease.cwd || below2(pi, lease.owner, rows)) return true;
+  if (lease.priorPi?.some((prior) => prior.pid === pi.pid && prior.start === pi.start)) return false;
+  return !all.some((other) => other.token !== lease.token && [other.owner, other.child].some((id) => id && alive2(id, rows) && below2(pi, id, rows)));
+}
 function uncertainPi(lease, all, rows) {
-  return rows.filter((r) => r.pi).some((pi) => {
-    if (pi.cwd === lease.cwd || below2(pi, lease.owner, rows)) return true;
-    if (lease.priorPi?.some((prior) => prior.pid === pi.pid && prior.start === pi.start)) return false;
-    return !all.some((other) => other.token !== lease.token && [other.owner, other.child].some((id) => id && alive2(id, rows) && below2(pi, id, rows)));
-  });
+  return rows.some((pi) => maybeOwnedPi(pi, lease, all, rows));
 }
 function registry2(dir) {
   return readdirSync14(dir).filter((n) => n.endsWith(".json")).map((n) => {
@@ -4203,8 +4223,9 @@ function registry2(dir) {
     return { file, lease: readLease(file) };
   });
 }
+var MOVE_LEASE = "confirm neither the recorded owner nor any child is still running, then move this lease out of the admission directory";
 function uncertainLease(file, detail) {
-  return new Error(`admission lease uncertain: ${file}: ${detail}; confirm neither the recorded owner nor any child is still running, then move this lease out of the admission directory`);
+  return new Error(`admission lease uncertain: ${file}: ${detail}; ${MOVE_LEASE}`);
 }
 async function leaseInventory(ctx, entries) {
   try {
@@ -4264,12 +4285,23 @@ function leases(entries, rows, ctx) {
   for (const entry2 of entries) checkLegacyStart(entry2, rows);
   return entries.flatMap((entry2) => {
     const { file, lease } = entry2;
-    if (alive2(lease.owner, rows)) return [lease];
+    if (alive2(lease.owner, rows)) return [entry2];
     if (!lease.child) checkUnrecordedChild(entry2, all, rows, ctx.now());
-    else if (alive2(lease.child, rows) || uncertainPi(lease, all, rows)) return [lease];
+    else if (alive2(lease.child, rows) || uncertainPi(lease, all, rows)) return [entry2];
     unlinkSync5(file);
     return [];
   });
+}
+function duplicateLease({ file, lease }, entries, rows) {
+  const ownerLive = alive2(lease.owner, rows);
+  const childLive = lease.child !== void 0 && alive2(lease.child, rows);
+  const owner = `owner pid ${lease.owner.pid} (${ownerLive ? "live" : "dead"})`;
+  const child = lease.child ? `child pid ${lease.child.pid} (${childLive ? "live" : "dead"})` : "child pid unrecorded";
+  const blocker = `already running in ${lease.cwd}: admission lease ${file} (${owner}, ${child})`;
+  if (ownerLive || childLive || !lease.child) return new Error(`${blocker}; ${MOVE_LEASE}`);
+  const all = entries.map((e) => e.lease);
+  const pids = rows.filter((pi) => maybeOwnedPi(pi, lease, all, rows)).map((pi) => pi.pid);
+  return new Error(`${blocker}; ownership cannot be ruled out because of unlisted Pi processes (pids ${pids.join(", ")}); ${MOVE_LEASE}`);
 }
 async function admit(ctx, request2, beforeLaunch) {
   const dir = join35(ctx.piAgentDir, "lanes-admission");
@@ -4280,7 +4312,10 @@ async function admit(ctx, request2, beforeLaunch) {
     if (!owner) throw new Error("admission controller identity unavailable");
     const active = leases(entries, rows, ctx);
     const pis = rows.filter((r) => r.pi);
-    if (active.some((l) => l.cwd === request2.cwd) || pis.some((p) => p.cwd === request2.cwd)) throw new Error(`already running in ${request2.cwd}`);
+    const blocker = active.find(({ lease: lease2 }) => lease2.cwd === request2.cwd);
+    if (blocker) throw duplicateLease(blocker, entries, rows);
+    const pi = pis.find((p) => p.cwd === request2.cwd);
+    if (pi) throw new Error(`already running in ${request2.cwd} (Pi pid ${pi.pid})`);
     const value = {
       version: 2,
       token: randomUUID5(),
@@ -5561,6 +5596,7 @@ Ops exits: 0 fire/OK, 1 nothing/missing, 2 usage/I/O/gh failure.
 Send: 3 ownership refusal (with --issue); --force requires an explicit reason.
 Nudge: 0 sent, 3 not sent, 4 tab/pane not found or print.
 Terminal backends: auto, terminal-app, iterm, tmux, print. Auto falls back to print.
+Resume handoff format: ${HANDOFF_FORMAT}
 Reap work: an owned pi-phase run, a build/test descendant (dotnet/msbuild/vstest,
   node/npm/yarn/pnpm test/build, vitest/jest, python -m pytest/unittest, docker build,
   cargo or make), or >=50 ms descendant CPU over two samples ~1 second apart.
