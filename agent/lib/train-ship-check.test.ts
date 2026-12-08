@@ -88,6 +88,22 @@ test('iterate-profile records are never ship evidence; full and legacy (no profi
   }
 });
 
+const policy = { source: 'path policy docs', components };
+
+test('path-scoped evidence requires every selected component and names the policy', async t => {
+  const f = await fixture(t, [record, { ...record, kind: 'test', label: 'Tier1 specs' }]);
+  assert.match(await gateEvidence(f.ctx, manifest, {}, {}, policy), /^Tier 1 policy: path policy docs\n/);
+});
+
+for (const allowUnconfiguredGate of [false, true]) {
+  test(`missing path-scoped evidence blocks${allowUnconfiguredGate ? ' even with the unconfigured-gate override' : ''}`, async t => {
+    const f = await fixture(t, [record, { ...record, kind: 'test', label: 'Tier1 specs', profile: 'iterate' }]);
+    await assert.rejects(gateEvidence(f.ctx, manifest, {}, { allowUnconfiguredGate }, policy), /\(path policy docs\): missing specs/);
+    if (allowUnconfiguredGate) assert.match(f.warnings.join('\n'), /--allow-unconfigured-gate ignored: path policies are configured for Test\/Repo/);
+    else assert.deepEqual(f.warnings, []);
+  });
+}
+
 test('component configuration rejects malformed regexes, kinds and schemas with TrainError', async t => {
   const f = await fixture(t);
   await mkdir(f.ctx.env.PI_TRAIN_DIR);

@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { loadManifest, saveManifest, slug, withManifestLock } from './train-manifest.mjs';
 import { selectTrain } from './train-resolve.mjs';
 import { checkBody, checkPackageLeaks, checkShip, gateEvidence, shipConfig } from './train-ship-check.mjs';
+import { selectGatePolicy } from './train-gate-policy.mjs';
 import { findTrainPR, linkFoldedPRs, notesMarker, reviewerNotes, shipBody, shipLabel, shipTitle, upsertTrainPR } from './train-ship-pr.mjs';
 import { preflight, publishText } from './train-publish.mjs';
 import { baseBranch } from './train-init.mjs';
@@ -66,7 +67,8 @@ export async function shipTrain(ctx, api, options, repo) {
     const prs = await checkShip(api, manifest, options);
     await checkPackageLeaks(ctx, manifest);
     const config = await shipConfig(ctx);
-    const evidence = await gateEvidence(ctx, manifest, config, options);
+    const policy = await selectGatePolicy(api, manifest, config);
+    const evidence = await gateEvidence(ctx, manifest, config, options, policy);
     const label = shipLabel(options, prs);
     const summary = options.summaryFile ? await readFile(resolve(ctx.cwd, options.summaryFile), 'utf8') : undefined;
     const trainPR = await findTrainPR(api, manifest);

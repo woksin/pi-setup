@@ -38,7 +38,7 @@ function validateComponent(component) {
 function nonemptyString(value) { return typeof value === 'string' && Boolean(value.trim()); }
 function objectMap(value) { return Boolean(value) && !Array.isArray(value) && typeof value === 'object'; }
 
-function validateComponentList(components) {
+export function validateComponentList(components) {
   if (!Array.isArray(components) || !components.length) throw new TrainError('gateComponents must contain nonempty component arrays');
   components.forEach(validateComponent);
   if (new Set(components.map(component => component.id)).size !== components.length) throw new TrainError('gateComponents ids must be unique');
@@ -78,11 +78,14 @@ function describeEvidence(record) {
   return `${record.kind}: ${record.label ?? ''} (${record.ts ?? ''})`;
 }
 
-function componentEvidence(manifest, components, records) {
+function componentEvidence(manifest, components, records, source) {
   const matches = components.map(component => ({ component, record: records.find(record =>
     record.kind === component.kind && new RegExp(component.label, 'i').test(record.label ?? '')) }));
   const missing = matches.filter(match => !match.record).map(match => match.component.id);
-  if (missing.length) throw new TrainError(`Tier 1 incomplete for ${manifest.head.slice(0, 7)}: missing ${missing.join(', ')}`);
+  if (missing.length) {
+    const scope = source ? ` (${source})` : '';
+    throw new TrainError(`Tier 1 incomplete for ${manifest.head.slice(0, 7)}${scope}: missing ${missing.join(', ')}`);
+  }
   return matches.map(({ component, record }) => `${component.id}: ${describeEvidence(record)}`).join('\n');
 }
 
@@ -95,11 +98,15 @@ function unconfiguredEvidence(ctx, manifest, evidence, options) {
   throw new TrainError(`no verified Tier 1 for ${manifest.head.slice(0, 7)}`);
 }
 
-export async function gateEvidence(ctx, manifest, config, options = {}) {
+export async function gateEvidence(ctx, manifest, config, options = {}, policy) {
   validateComponents(config);
   const directory = join(ctx.env.HOME, '.pi', 'agent', 'pi-phase', 'state', 'ledger');
   const records = await ledgerEntries(directory);
   const evidence = records.filter(record => validGateRecord(record, manifest));
+  if (policy) {
+    if (options.allowUnconfiguredGate) ctx.err(`warning: --allow-unconfigured-gate ignored: path policies are configured for ${manifest.repo}`);
+    return `Tier 1 policy: ${policy.source}\n${componentEvidence(manifest, policy.components, evidence, policy.source)}`;
+  }
   const components = gateComponentsFor(config, manifest.repo);
   if (components) return componentEvidence(manifest, components, evidence);
   return unconfiguredEvidence(ctx, manifest, evidence, options);
