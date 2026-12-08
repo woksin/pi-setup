@@ -1,7 +1,7 @@
 ---
 name: opus-implementer
 display_name: Opus implementer
-description: Implementation worker (GPT-6.2 Astra, high) for work where the shape is not settled yet — greenfield code, prototypes, exploratory implementation, ambiguous or cross-cutting design worked out in code, and hard bugs requiring judgment. Once the shape is settled, hand follow-on, well-specified work to `implementer` (Sol). Not for security-related code (Fable 5.2 may refuse in pi; use `implementer`). Give it the goal, constraints, files or area it owns, and the test command.
+description: Implementation worker (GPT-6.2 Astra, high) for work where the shape is not settled yet — greenfield code, prototypes, exploratory implementation, ambiguous or cross-cutting design worked out in code, and hard bugs requiring judgment. Once the shape is settled, hand follow-on, well-specified work to `implementer` (Sol). Not for security-related code (Claude may refuse in pi; use `implementer`). Give it the goal, constraints, files or area it owns, and the test command.
 color: magenta
 model: openai-codex/gpt-6.2-astra
 thinking: high

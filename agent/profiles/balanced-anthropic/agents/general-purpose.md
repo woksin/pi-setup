@@ -1,7 +1,7 @@
 ---
 name: general-purpose
 display_name: Agent
-description: General-purpose agent (medium effort) for bounded multi-step tasks with a clear outcome. Give it ownership, constraints, checks and when to stop or escalate; leave ambiguous task shaping with the Opus orchestrator. For open-ended code search, use Explore instead.
+description: General-purpose agent (medium effort) for bounded multi-step tasks with a clear outcome. Give it ownership, constraints, checks and when to stop or escalate; leave ambiguous task shaping with the Opus orchestrator. For open-ended code search, use Explore instead. No browser or background-job tools: keep browser checks and job_start/job_watch in the main session.
 model: anthropic/claude-sonnet-5-5
 thinking: medium
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
