@@ -9,10 +9,11 @@
  * is sent, blocks tool calls, and records why. The caller (for example the review workflow) then sees a failed
  * agent, never a result from the wrong provider.
  *
- * pi-subagents loads this extension into a child only when the child's selected definition lists it, so a child
- * that runs it has opted in. The pinned model comes from pi-subagents' own loader (`loadCustomAgents`) for the
- * session's cwd; when that definition does not list the guard (for example a spawn whose target directory differs
- * from the directory its definition came from), the pin cannot be verified and the child stops (fail closed).
+ * pi-subagents can also load this extension by inheritance. Look up the agent in the child and main session
+ * directories and in `process.cwd()`, where pi-subagents selects definitions. Any explicit listing requires
+ * verification. Skip only if at least one definition is visible and all of them inherit extensions; otherwise
+ * fail closed if the pin cannot be verified. The loader reads current files, not a spawn-time snapshot: edits
+ * before the first lookup can change the verdict, and anyone who can edit agent files already controls routing.
  * The process root (the interactive or headless main session, which auto-loads every extension) is untouched.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -42,6 +43,9 @@ export const subagentsLoader: AgentLoader = async (cwd) => {
 const listsGuard = (extensions: unknown) =>
 	Array.isArray(extensions) && extensions.some((entry) => typeof entry === "string" && entry.trim().toLowerCase() === GUARD_EXTENSION);
 
+const inheritsExtensions = (extensions: unknown) =>
+	extensions === true || (Array.isArray(extensions) && extensions.includes("*"));
+
 const ROOT = Symbol.for("pi.exact-model-guard.root");
 const ROOT_CWD = Symbol.for("pi.exact-model-guard.root-cwd");
 
@@ -70,11 +74,9 @@ export function resetProcessRoot(): void {
 export type Verdict = { kind: "ok" } | { kind: "skip" } | { kind: "stop"; text: string; expected?: string };
 
 /**
- * For a child session that runs the guard (so its selected definition opted in): `ok` only when every candidate
- * definition of its agent that lists the guard pins exactly the model about to be called. Candidates come from the
- * child's cwd and the process root's cwd (the spawn reads definitions from the spawner's directory, which can differ
- * from the target directory), so an ambiguous pin stops too. `stop` whenever the pin cannot be established. `skip`
- * only for the process root.
+ * For an opted-in child, return `ok` only when every visible definition listing the guard pins the model about
+ * to be called. An ambiguous or missing pin stops. When no definition opts in, skip only for the process root
+ * or when there is at least one visible definition and all visible definitions inherit extensions.
  */
 export function verdict(
 	name: string | undefined,
@@ -90,8 +92,10 @@ export function verdict(
 	if (failed || !all.length) {
 		return { kind: "stop", text: `exact-model-guard: cannot load agent definitions to check "${name}" (${failed?.message ?? "none loaded"}); stopped before calling ${actual}.` };
 	}
-	const candidates = (all as Map<string, AgentDefinition>[]).map((registry) => registry.get(name)).filter((agent): agent is AgentDefinition => !!agent && listsGuard(agent.extensions));
+	const visible = (all as Map<string, AgentDefinition>[]).map((registry) => registry.get(name)).filter((agent): agent is AgentDefinition => !!agent);
+	const candidates = visible.filter((agent) => listsGuard(agent.extensions));
 	if (!candidates.length) {
+		if (visible.length && visible.every((agent) => inheritsExtensions(agent.extensions))) return { kind: "skip" };
 		return { kind: "stop", text: `exact-model-guard: no definition of "${name}" visible from this or the main session's directory lists exact-model-guard, so the spawned agent's pinned model cannot be verified; stopped before calling ${actual}.` };
 	}
 	const mismatch = candidates.find((agent) => agent.model !== actual);
@@ -116,7 +120,7 @@ export function createGuard(load: AgentLoader) {
 			if (!violation) {
 				const name = agentNameFromSession(ctx.sessionManager.getSessionName?.());
 				if (name && !agents) {
-					const dirs = [...new Set([ctx.cwd, rootCwd()].filter((dir): dir is string => !!dir))];
+					const dirs = [...new Set([ctx.cwd, rootCwd(), process.cwd()].filter((dir): dir is string => !!dir))];
 					agents = await Promise.all(dirs.map((dir) => load(dir).catch((error) => (error instanceof Error ? error : new Error(String(error))))));
 				}
 				const result = verdict(name, agents ?? [], ctx.model);
