@@ -52,6 +52,7 @@ Agent frontmatter in `~/.pi/agent/agents/*.md` is the source of model routing; n
 - `planner` only for >3 implementation files, cross-repo work or a named open design question.
 - `reviewer` reviews GPT-written work; `sol-reviewer` reviews Claude-written work; `second-opinion` for hard reasoning only.
 - Do not call `get_subagent_result` with `wait: true`; completion notifications wake you.
+- Subagents get no `browser_*` or background-job tools (`job_start`, `job_watch`, `job_kill`), whatever their tool list says. Keep browser checks and background jobs or watches in the main session; a subagent may run a blocking check through `pi-phase run`.
 
 ## Questions
 
