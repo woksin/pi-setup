@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { LanesCtx } from "../ctx.ts";
 import { sessionDirFor } from "../names.ts";
+import { isChildSession } from "../sessions.ts";
 import { jsonFiles, mtime } from "./files.ts";
 import { absolute } from "./process.ts";
 import { sessionWork } from "./session-work.ts";
@@ -77,9 +78,13 @@ function validHeader(header: Record<string, any>): boolean {
 function newestSession(dir: string): string {
   const files = readdirSync(dir).filter(n => n.endsWith(".jsonl")).map(n => join(dir, n));
   files.sort((a, b) => mtime(b) - mtime(a) || a.localeCompare(b));
-  if (!files.length) throw new Error("session file unknown");
-  if (files.length > 1 && mtime(files[0]) === mtime(files[1])) throw new Error("conflict: equally new sessions");
-  return files[0];
+  const first = files.findIndex(file => !isChildSession(file));
+  if (first < 0) throw new Error("session file unknown");
+  const latest = mtime(files[first]);
+  for (let i = first + 1; i < files.length && mtime(files[i]) === latest; i++) {
+    if (!isChildSession(files[i])) throw new Error("conflict: equally new sessions");
+  }
+  return files[first];
 }
 
 function checkIdentity(lease: Record<string, any> | undefined, beat: Record<string, any> | undefined): void {

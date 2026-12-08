@@ -18,7 +18,7 @@ export async function status(c: Config, root: string, ctx: LanesCtx, all = false
     ].sort((a, b) => b.at.getTime() - a.at.getTime());
     rows.push([
       lane.label, lane.role, lane.parent, lane.repo ?? "-", lane.branch ?? "-", pid,
-      String(idleMinutes(lane.cwd, ctx) ?? "-"), await backend.status(lane.id) || "-",
+      String(idleMinutes(lane.cwd, ctx, { mainOnly: true }) ?? "-"), await backend.status(lane.id) || "-",
       lastMessage(messages[0], ctx),
     ]);
   }
