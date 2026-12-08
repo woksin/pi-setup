@@ -19,7 +19,7 @@ test("run holds lease through wrapper relaunch, forwards verified cancellation, 
   let spawned!: () => void; const ready = new Promise<void>(resolve => { spawned = resolve; });
   const signals: string[] = [];
   ctx.spawnInherited = (exe, args, options) => {
-    assert.equal(exe, "/fake/pi-session"); assert.deepEqual(args, [`@${join(ctx.home, c.coordinator.prompt)}`]);
+    assert.equal(exe, "/fake/pi-session"); assert.deepEqual(args, ["--model", "anthropic/claude-opus-5-5", `@${join(ctx.home, c.coordinator.prompt)}`]);
     assert.equal(options.cwd, ctx.home); assert.equal(options.env.PI_ORCH_ID, "L0"); assert.equal(options.env.KEEP, "yes"); assert.equal(options.env.PI_MCP_CONFIG_MODE, undefined);
     rows.push({ pid: 20, ppid: process.pid, start: "wrapper", pi: false });
     const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => { finish = resolve; });
@@ -135,7 +135,7 @@ test("printed bundled command reserves nothing; execution admits an isolated inh
   for (const key of ["LANES_DIR", "TMUX", "TERM_PROGRAM", "LANES_TEMPLATES"]) delete env[key];
   writeFileSync(join(bin, "pgrep"), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   writeFileSync(join(bin, "ps"), '#!/bin/sh\nprintf "%s 1 Fri Jan 2 03:04:00 2026 node\\n" "$PPID"\nif test -f "$CHILD_FILE"; then p=$(cat "$CHILD_FILE"); if kill -0 "$p" 2>/dev/null; then printf "%s %s Fri Jan 2 03:04:01 2026 wrapper\\n" "$p" "$PPID"; fi; fi\n', { mode: 0o755 });
-  writeFileSync(join(bin, "pi-session"), '#!/bin/sh\necho $$ > "$CHILD_FILE"\nprintf "fake-child:%s:%s\\n" "$PI_ORCH_ID" "$1"\nsleep 0.2\nexit 17\n', { mode: 0o755 });
+  writeFileSync(join(bin, "pi-session"), '#!/bin/sh\necho $$ > "$CHILD_FILE"\nprintf "fake-child:%s:%s\\n" "$PI_ORCH_ID" "$3"\nsleep 0.2\nexit 17\n', { mode: 0o755 });
   const cli = join(REPO, "installer/dist/lanes.mjs");
   const invoke = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, cwd: home, encoding: "utf8", timeout: 10000 });
   assert.equal(invoke("init", root, "--terminal", "print").status, 0);

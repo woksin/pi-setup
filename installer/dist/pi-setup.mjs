@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 3ed56c5a327ca67f33fb547a34e8c6ef2d8ac5d46397eb33e7bd64c20333af90
+// pi-setup-source-sha256: 1d19d2c9d19d7c6a50b9ccd6ddc6d7e62b1da3f820951a8f149e39b3f204c38b
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -571,6 +571,8 @@ function validate(value, root = process.cwd(), home = homedir3()) {
   require2(c2.launch && text4(c2.launch.wrapper), "launch.wrapper");
   require2(typeof c2.launch.preapproveMcp === "boolean", "launch.preapproveMcp");
   require2(c2.launch.approveProjectTrust === void 0 || typeof c2.launch.approveProjectTrust === "boolean", "launch.approveProjectTrust");
+  require2(c2.launch.coordinatorModel === void 0 || text4(c2.launch.coordinatorModel), "launch.coordinatorModel");
+  require2(c2.launch.laneModel === void 0 || text4(c2.launch.laneModel), "launch.laneModel");
   require2(Array.isArray(c2.launch.unsetEnv) && c2.launch.unsetEnv.every((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s)), "launch.unsetEnv");
   if (c2.idle !== void 0) require2(c2.idle && Number.isInteger(c2.idle.minutes) && c2.idle.minutes > 0, "idle.minutes");
   if (c2.github !== void 0) {
@@ -591,6 +593,7 @@ function validate(value, root = process.cwd(), home = homedir3()) {
     require2(lane.group === null || typeof lane.group === "string" && validId(lane.group) && !["ALL", c2.messages.broadcast].includes(lane.group), `${key}.group`);
     require2(lane.issue === void 0 || Number.isInteger(lane.issue) && lane.issue > 0, `${key}.issue`);
     require2(lane.goal === void 0 || text4(lane.goal), `${key}.goal`);
+    require2(lane.model === void 0 || text4(lane.model), `${key}.model`);
     validateHierarchyFields(lane, c2, key);
   }
   validateHierarchy(c2, root, home);
@@ -5109,7 +5112,8 @@ async function run(id, opts, c2, root, ctx, beforeLaunch) {
   if (approve) ctx.out(`project trust approved for ${target.cwd} (launch.approveProjectTrust)`);
   else if (!target.coordinator && !c2.launch.approveProjectTrust && hasProjectFiles(target.cwd))
     ctx.out("pi will ask for project trust; set launch.approveProjectTrust to true in lanes.json to approve lanes-created worktrees");
-  const piArgs = approve ? ["--approve", `@${prompt}`] : [`@${prompt}`];
+  const model = target.coordinator ? c2.launch.coordinatorModel ?? DEFAULT_COORDINATOR_MODEL : target.lane?.model ?? c2.launch.laneModel ?? DEFAULT_LANE_MODEL;
+  const piArgs = [...approve ? ["--approve"] : [], "--model", model, `@${prompt}`];
   let child;
   try {
     child = (ctx.spawnInherited ?? nativeSpawn)(wrapper, piArgs, { cwd: target.cwd, env });
@@ -5190,6 +5194,7 @@ async function run(id, opts, c2, root, ctx, beforeLaunch) {
   }
   return result3.code ?? 1;
 }
+var DEFAULT_COORDINATOR_MODEL, DEFAULT_LANE_MODEL;
 var init_run = __esm({
   "src/lanes/commands/run.ts"() {
     init_admission();
@@ -5200,6 +5205,8 @@ var init_run = __esm({
     init_backend();
     init_status_line();
     init_registration();
+    DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-5";
+    DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-5";
   }
 });
 
