@@ -47,6 +47,7 @@ for (const [reason, gatePathPolicies] of [
   ['non-object policy', { [repo]: [null] }],
   ['missing id', { [repo]: [{ paths: docs.paths, components: docs.components }] }],
   ['blank id', { [repo]: [{ ...docs, id: ' ' }] }],
+  ['id with newline or markdown', { [repo]: [{ ...docs, id: 'docs\n**ok**' }] }],
   ['duplicate id', { [repo]: [docs, { ...tooling, id: docs.id }] }],
   ['empty paths', { [repo]: [{ ...docs, paths: [] }] }],
   ['unknown key', { [repo]: [{ ...docs, path: docs.paths }] }],
@@ -79,7 +80,7 @@ test('all paths inside one policy select its components using the exact verified
   assert.deepEqual(calls, [
     [manifest.worktree, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'], { allowFailure: true }],
     [manifest.worktree, ['merge-base', '--is-ancestor', baseSha, manifest.head], { allowFailure: true }],
-    [manifest.worktree, ['diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', baseSha, manifest.head, '--'], { allowFailure: true }],
+    [manifest.worktree, ['diff', '--name-only', '--no-renames', '--no-relative', '--ignore-submodules=none', '-z', baseSha, manifest.head, '--'], { allowFailure: true }],
   ]);
 });
 

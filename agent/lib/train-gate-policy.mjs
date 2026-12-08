@@ -51,7 +51,7 @@ function validatePolicy(policy, repo, ids, owners) {
     throw refusal(`invalid path policy for ${repo}; expected only id, paths and components`);
   }
   const { id, paths, components } = policy;
-  if (typeof id !== 'string' || !id.trim() || ids.has(id)) throw refusal(`path policy ids must be nonempty and unique for ${repo}`);
+  if (typeof id !== 'string' || !/^[\w.-]+$/.test(id) || ids.has(id)) throw refusal(`path policy ids must be unique and use only letters, digits, _, . and - for ${repo}`);
   ids.add(id);
   validatePaths(paths, repo, id, owners);
   try { validateComponentList(components); }
@@ -94,7 +94,7 @@ async function verifiedBase(api, { base, head, worktree }) {
 }
 
 async function changedPaths(api, { head, worktree }, baseSha) {
-  const result = await api.git(worktree, ['diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', baseSha, head, '--'], { allowFailure: true });
+  const result = await api.git(worktree, ['diff', '--name-only', '--no-renames', '--no-relative', '--ignore-submodules=none', '-z', baseSha, head, '--'], { allowFailure: true });
   if (result.status !== 0) throw refusal('cannot compute train diff', 2);
   if (!result.stdout) return [];
   const paths = result.stdout.split('\0');
