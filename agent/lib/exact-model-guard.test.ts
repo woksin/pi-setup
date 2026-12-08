@@ -23,7 +23,7 @@ test("agentNameFromSession strips the #id suffix", () => {
 	assert.equal(agentNameFromSession(""), undefined);
 });
 
-test("verdict: pinned model ok; anything unverifiable stops; only the process root skips", () => {
+test("verdict: a matching pin passes, unverifiable pins stop, and the process root skips", () => {
 	assert.deepEqual(verdict("reviewer", REGISTRY, OPUS), { kind: "ok" });
 	const stop = verdict("reviewer", REGISTRY, SOL);
 	assert.equal(stop.kind, "stop");
@@ -31,14 +31,34 @@ test("verdict: pinned model ok; anything unverifiable stops; only the process ro
 	assert.match((verdict("reviewer", REGISTRY, undefined) as { text: string }).text, /an unknown model/);
 	assert.match((verdict("unpinned", REGISTRY, OPUS) as { text: string }).text, /pins no model/);
 	assert.match((verdict("reviewer", new Error("boom"), OPUS) as { text: string }).text, /cannot load agent definitions .*boom/);
-	// The guard runs only in children whose selected definition lists it: a cwd definition that does not is a mismatch.
 	assert.match((verdict("grunt", REGISTRY, SOL) as { text: string }).text, /lists exact-model-guard, so the spawned agent's pinned model cannot be verified/);
-	assert.equal(verdict("inherits", REGISTRY, OPUS).kind, "stop"); // extensions: true is not an explicit listing
 	assert.equal(verdict("nobody", REGISTRY, OPUS).kind, "stop");
 	assert.match((verdict(undefined, REGISTRY, OPUS) as { text: string }).text, /cannot identify this agent/);
 	assert.deepEqual(verdict("reviewer", REGISTRY, SOL, false), { kind: "skip" }); // process root
 	const upper = agents([{ name: "r", model: "anthropic/claude-opus-5-5", extensions: [" EXACT-Model-Guard "] }]);
 	assert.deepEqual(verdict("r", upper, OPUS), { kind: "ok" }); // listing is case-insensitive like pi-subagents
+});
+
+test("verdict: definitions that all inherit extensions skip, with or without a model pin", () => {
+	for (const extensions of [true, ["*"], ["*", "provider-fallback"]]) {
+		for (const model of ["anthropic/claude-opus-5-5", undefined]) {
+			const inherited = agents([{ name: "inherits", model, extensions }]);
+			assert.deepEqual(verdict("inherits", inherited, SOL), { kind: "skip" });
+		}
+	}
+	const withoutGuard = agents([{ name: "inherits", extensions: ["provider-fallback"] }]);
+	assert.equal(verdict("inherits", [REGISTRY, withoutGuard], OPUS).kind, "stop");
+	assert.equal(verdict("inherits", [REGISTRY, new Error("boom")], OPUS).kind, "stop");
+});
+
+test("verdict: an explicit guard listing takes precedence over inheritance in either registry", () => {
+	for (const extensions of [["exact-model-guard"], ["*", "exact-model-guard"]]) {
+		const explicit = agents([{ name: "inherits", model: "anthropic/claude-opus-5-5", extensions }]);
+		for (const registries of [[REGISTRY, explicit], [explicit, REGISTRY]]) {
+			assert.deepEqual(verdict("inherits", registries, OPUS), { kind: "ok" });
+			assert.equal(verdict("inherits", registries, SOL).kind, "stop");
+		}
+	}
 });
 
 /** Starts a main session first so later harnesses are children, as in a real pi process. */
@@ -87,6 +107,36 @@ test("a substituted model aborts before the request, blocks tools and records on
 	assert.equal(good.aborts(), 1);
 });
 
+test("an inherit-all child is not aborted and its tools are not blocked", async () => {
+	await freshProcess();
+	const child = harness(async () => REGISTRY, { sessionName: "inherits#1", model: SOL });
+	await child.handlers.session_start({}, child.ctx);
+	await child.handlers.before_agent_start({}, child.ctx);
+	await child.handlers.before_provider_request({ payload: {} }, child.ctx);
+	assert.equal(await child.handlers.tool_call({ toolName: "read" }, child.ctx), undefined);
+	assert.equal(child.aborts(), 0);
+	assert.equal(child.appended.length, 0);
+});
+
+test("an explicit pin in process.cwd() is enforced even when the child and root definitions inherit", async () => {
+	resetProcessRoot();
+	const cwd = process.cwd();
+	const explicit = agents([{ name: "inherits", model: "anthropic/claude-opus-5-5", extensions: ["exact-model-guard"] }]);
+	const load: AgentLoader = async (dir) => (dir === cwd ? explicit : REGISTRY);
+	const main = harness(load, { hasUI: true, sessionName: "main" });
+	main.ctx.cwd = join(cwd, "root");
+	await main.handlers.session_start({}, main.ctx);
+	const child = harness(load, { sessionName: "inherits#1", model: OPUS });
+	child.ctx.cwd = join(cwd, "child");
+	await child.handlers.session_start({}, child.ctx);
+	await child.handlers.before_provider_request({ payload: {} }, child.ctx);
+	assert.equal(child.aborts(), 0);
+	child.ctx.model = SOL;
+	await child.handlers.before_provider_request({ payload: {} }, child.ctx);
+	assert.equal(child.aborts(), 1);
+	assert.equal(child.appended[0].data.expected, "anthropic/claude-opus-5-5");
+});
+
 test("a loader failure fails closed for children; the process root (UI or headless) is untouched and never loads", async () => {
 	await freshProcess();
 	const failing = harness(async () => { throw new Error("module missing"); }, { sessionName: "reviewer#1", model: OPUS });
@@ -116,6 +166,7 @@ test("the default loader resolves agents through pi-subagents' own discovery (pr
 	const cwd = mkdtempSync(join(tmpdir(), "emg-cwd-"));
 	mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
 	writeFileSync(join(cwd, ".pi", "agents", "probe-reviewer.md"), "---\nmodel: anthropic/claude-opus-5-5\nextensions: [exact-model-guard]\n---\nbody\n");
+	writeFileSync(join(cwd, ".pi", "agents", "probe-inherits.md"), "---\nextensions: '*'\n---\nbody\n");
 	let loaded: Map<string, AgentDefinition>;
 	try {
 		loaded = await subagentsLoader(cwd);
@@ -126,6 +177,7 @@ test("the default loader resolves agents through pi-subagents' own discovery (pr
 	const probe = loaded.get("probe-reviewer");
 	assert.equal(probe?.model, "anthropic/claude-opus-5-5");
 	assert.deepEqual(verdict("probe-reviewer", loaded, SOL).kind, "stop");
+	assert.deepEqual(verdict("probe-inherits", loaded, SOL), { kind: "skip" });
 });
 
 test("ambiguous pins stop: the spawner's (root) definition pins another model than the target dir's", async () => {
