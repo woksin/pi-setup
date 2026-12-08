@@ -1,4 +1,4 @@
-"""Shared, fail-closed bin-only planning for cleanup and sampled diagnostics."""
+"""Shared, fail-closed build artifact planning for cleanup and sampled diagnostics."""
 import json
 import math
 import os
@@ -24,6 +24,14 @@ def threshold():
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return 50
+
+
+def include_obj_enabled():
+    try:
+        config = json.loads((Path.home() / '.pi/agent/dev-doctor.json').read_text())
+        return config['disk']['bin_sweep_include_obj'] is True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def within(path, root):
@@ -64,9 +72,27 @@ def guards(runner):
     return (busy, active, opened), None
 
 
-def candidates(root, runner, deadline, now):
+def prune_build_dirs(directory, dirs, files, include_obj):
+    """Prune the project search walk and return eligible artifact dirs for a separate scan."""
+    dirs[:] = [d for d in dirs if d not in
+               ('.git', 'node_modules', '.ai-work', '.worktrees',
+                '.venv', 'venv', '.tox', 'vendor', 'target', '__pycache__')
+               and (d != 'obj' or include_obj) and not (directory / d).is_symlink()]
+    names = [name for name in ('bin', 'obj') if name in dirs]
+    for name in names:
+        dirs.remove(name)
+    if not names:
+        return []
+    has_project = any(Path(filename).suffix in ('.csproj', '.fsproj', '.vbproj')
+                      and (directory / filename).is_file() for filename in files)
+    if has_project or ('bin' in names and (directory / 'obj/project.assets.json').is_file()):
+        return [directory / name for name in names]
+    return []
+
+
+def candidates(root, runner, deadline, now, include_obj=False):
     """A partial walk, recent file, tracked file or failed probe keeps the worktree."""
-    bins, size, visited = [], 0, 0
+    artifacts, size, visited = [], 0, 0
     try:
         def walk_error(error):
             raise error
@@ -74,20 +100,8 @@ def candidates(root, runner, deadline, now):
             visited += 1
             if visited > 100000 or time.monotonic() >= deadline:
                 return [], 0, 'walk budget exhausted'
-            dirs[:] = [d for d in dirs if d not in
-                       ('.git', 'node_modules', 'obj', '.ai-work', '.worktrees',
-                        '.venv', 'venv', '.tox', 'vendor', 'target', '__pycache__')
-                       and not (Path(directory) / d).is_symlink()]
-            for name in list(dirs):
-                if name != 'bin':
-                    continue
-                path = Path(directory) / name
-                dirs.remove(name)
-                if not (any(Path(filename).suffix in ('.csproj', '.fsproj', '.vbproj')
-                            and (Path(directory) / filename).is_file() for filename in files)
-                        or (Path(directory) / 'obj/project.assets.json').is_file()):
-                    continue
-                bins.append(path)
+            for path in prune_build_dirs(Path(directory), dirs, files, include_obj):
+                artifacts.append(path)
                 for subdir, subdirs, names in os.walk(path, onerror=walk_error):
                     visited += 1
                     if visited > 100000 or time.monotonic() >= deadline:
@@ -99,20 +113,20 @@ def candidates(root, runner, deadline, now):
                             return [], 0, 'walk budget exhausted'
                         entry = (Path(subdir) / filename).lstat()
                         if entry.st_mtime > now - 3600:
-                            return [], 0, 'bin write within 60 min'
+                            return [], 0, f'{path.name} write within 60 min'
                         if stat.S_ISREG(entry.st_mode):
                             size += entry.st_size
-        if not bins:
-            return [], 0, 'no bin directories'
+        if not artifacts:
+            return [], 0, 'no bin or obj directories' if include_obj else 'no bin directories'
         tracked = runner(['git', '-C', str(root), 'ls-files', '-z', '--'] +
-                         [str(p.relative_to(root)) for p in bins], timeout=10)
+                         [str(p.relative_to(root)) for p in artifacts], timeout=10)
         if tracked is None:
             return [], 0, 'git ls-files failed'
         if tracked:
-            return [], 0, 'tracked files in bin'
+            return [], 0, 'tracked files in bin/obj' if include_obj else 'tracked files in bin'
     except OSError as error:
         return [], 0, f'bin scan failed: {error}'
-    return bins, size, None
+    return artifacts, size, None
 
 
 def bin_bytes(path, deadline):
@@ -132,7 +146,7 @@ def bin_bytes(path, deadline):
 
 def remove_bin(candidate):
     if candidate.is_symlink():
-        raise OSError('bin identity changed to symlink')
+        raise OSError(f'{candidate.name} identity changed to symlink')
     shutil.rmtree(candidate)
 
 
@@ -149,7 +163,7 @@ def add_notes(rows):
 
 
 def interrupted_row(row, pending, freed, deleted, deadline):
-    """Account for a deadline stop with `pending` bins left: bytes freed so far, and the reason to continue next run."""
+    """Account for a deadline stop with `pending` artifacts left and report bytes freed so far."""
     reason = 'step deadline (partial root; continues next run)'
     try:
         freed -= sum(bin_bytes(path, deadline) for path in pending)
@@ -158,8 +172,13 @@ def interrupted_row(row, pending, freed, deleted, deadline):
     row.update(action='cleared' if deleted else 'skipped', bytes_freed=max(0, freed) if deleted else 0, reason=reason)
 
 
+def opened_artifact(opened, artifacts):
+    return next((path.name for p in opened for path in artifacts if within(p, path)), None)
+
+
 def sweep(roots, runner, apply=False, budget=60):
     limit = threshold()
+    include_obj = include_obj_enabled()
     deadline = time.monotonic() + budget
     probe = runner
     def runner(cmd, timeout=10):
@@ -187,47 +206,48 @@ def sweep(roots, runner, apply=False, budget=60):
         if reason:
             row['reason'] = reason
             continue
-        bins, size, reason = candidates(root, runner, deadline, time.time())
+        artifacts, size, reason = candidates(root, runner, deadline, time.time(), include_obj)
         if reason:
             row['reason'] = reason
             continue
-        protected = [(path, retained_reason(path)) for path in bins]
+        protected = [(path, retained_reason(path)) for path in artifacts]
         kept = [{'path': str(path), 'reason': reason} for path, reason in protected if reason]
         if kept:
             row['retained'] = kept
-            bins = [path for path, reason in protected if not reason]
+            artifacts = [path for path, reason in protected if not reason]
             try:
-                size = sum(bin_bytes(path, deadline) for path in bins)
+                size = sum(bin_bytes(path, deadline) for path in artifacts)
             except OSError as error:
                 row['reason'] = f'bin scan failed: {error}'
                 continue
             row['bytes'] = size
-            if not bins:
+            if not artifacts:
                 row['reason'] = kept[0]['reason']
                 continue
-        if any(within(p, path) for p in opened for path in bins):
-            row['reason'] = 'busy: process has open files in bin'
+        if name := opened_artifact(opened, artifacts):
+            row['reason'] = f'busy: process has open files in {name}'
             continue
-        row.update(action='planned', reason='idle bins; obj kept', bytes=size)
+        reason = 'idle bins and obj' if any(path.name == 'obj' for path in artifacts) else 'idle bins; obj kept'
+        row.update(action='planned', reason=reason, bytes=size)
         if apply:
             current, reason = guards(runner)  # recheck after the potentially long scan
             if not reason:
                 busy, phases, opened = current
                 if any(within(p, root) for p in busy + phases):
                     reason = 'busy: build files or phase cwd appeared before apply'
-                elif any(within(p, path) for p in opened for path in bins):
-                    reason = 'busy: process opened files in bin before apply'
+                elif name := opened_artifact(opened, artifacts):
+                    reason = f'busy: process opened files in {name} before apply'
             if reason:
                 row.update(action='skipped', reason=reason, bytes=0)
                 continue
             try:
                 freed = size
                 deleted = 0
-                for index, path in enumerate(bins):
+                for index, path in enumerate(artifacts):
                     try:
                         reason = delete_candidate(path, remove_bin)
                     except SweepInterrupted as stop:
-                        interrupted_row(row, bins[index:], freed, deleted, deadline)
+                        interrupted_row(row, artifacts[index:], freed, deleted, deadline)
                         add_notes(rows)
                         stop.rows = rows
                         raise

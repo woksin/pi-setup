@@ -2,7 +2,8 @@
   "disk": {
     "build_floor_gib": 25,
     "cleanup_trigger_gib": 40,
-    "bin_sweep_below_gib": 50
+    "bin_sweep_below_gib": 50,
+    "bin_sweep_include_obj": false
   },
   "owned_container_rules": [
     {
