@@ -37,7 +37,12 @@ export function terminalBackend(name: string): TerminalBackend {
     if (name === "print") { ctx.out(command); return 0; }
     let cmd: string; let args: string[];
     if (name === "terminal-app") {
-      cmd = "osascript"; args = ["-e", `tell application "Terminal" to do script "${appleScriptTabCommand(command)}"`, "-e", 'tell application "Terminal" to activate'];
+      cmd = "osascript"; args = ["-e", `tell application "Terminal"
+set launchedTab to do script "${appleScriptTabCommand(command)}"
+if launchedTab is missing value then error "Terminal did not return a launched tab"
+activate
+end tell
+return "launched"`];
     } else if (name === "iterm") {
       cmd = "osascript"; args = ["-e", `tell application "iTerm2"\ncreate window with default profile\ntell current session of current window to write text "${appleScriptTabCommand(command)}"\nactivate\nend tell`];
     } else {
@@ -51,6 +56,11 @@ export function terminalBackend(name: string): TerminalBackend {
     }
     const result = await ctx.run(cmd, args, { timeoutMs: 30000 });
     if (result.code !== 0) { ctx.err(`${cmd} failed: ${result.stderr.trim()}`); ctx.out(command); return 1; }
+    if (name === "terminal-app" && result.stdout.trim() !== "launched") {
+      ctx.err("terminal-app did not confirm launch. If no tab opened, run the printed command manually.");
+      ctx.out(command);
+      return 1;
+    }
     if (name === "tmux" && !ctx.env.TMUX) ctx.out("attach with: tmux attach -t lanes");
     return 0;
   } };

@@ -44,7 +44,8 @@ esac`);
     const answers: unknown[] = [root, selected, "1", "goal", "Fix the thing", true, true];
     const next = () => { assert.ok(answers.length, "unexpected prompt"); return Promise.resolve(answers.shift() as never); };
     const p: Prompter = { intro: () => {}, outro: () => {}, note: () => {}, spinner: () => ({ start: () => {}, stop: () => {} }), confirm: next, select: next, text: next, multiselect: next, isCancel: (v) => v === CANCEL };
-    assert.equal(await main(["lanes"], ctx, p), 0, errors.join("\n")); assert.equal(answers.length, 0);
+    assert.equal(await main(["lanes"], ctx, p), 1, errors.join("\n")); assert.equal(answers.length, 0);
+    assert.match(errors.at(-1)!, /auto.*nothing was launched/);
     const c = JSON.parse(readFileSync(join(root, "lanes.json"), "utf8")); assert.equal(c.lanes.length, 2);
     assert.equal(c.terminal.backend, "auto");
     for (const [i, lane] of c.lanes.entries()) {

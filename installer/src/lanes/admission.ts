@@ -110,13 +110,15 @@ function below(row: AdmissionProcess, owner: Identity, rows: AdmissionProcess[])
 }
 /** A reparented Pi with a changed cwd cannot be proven to belong to an exited wrapper.
  * Only processes present before admission or owned by another verified controller are unrelated. */
+function maybeOwnedPi(pi: AdmissionProcess, lease: Lease, all: Lease[], rows: AdmissionProcess[]): boolean {
+  if (!pi.pi) return false;
+  if (pi.cwd === lease.cwd || below(pi, lease.owner, rows)) return true;
+  if (lease.priorPi?.some(prior => prior.pid === pi.pid && prior.start === pi.start)) return false;
+  return !all.some(other => other.token !== lease.token
+    && [other.owner, other.child].some(id => id && alive(id, rows) && below(pi, id, rows)));
+}
 function uncertainPi(lease: Lease, all: Lease[], rows: AdmissionProcess[]): boolean {
-  return rows.filter(r => r.pi).some(pi => {
-    if (pi.cwd === lease.cwd || below(pi, lease.owner, rows)) return true;
-    if (lease.priorPi?.some(prior => prior.pid === pi.pid && prior.start === pi.start)) return false;
-    return !all.some(other => other.token !== lease.token
-      && [other.owner, other.child].some(id => id && alive(id, rows) && below(pi, id, rows)));
-  });
+  return rows.some(pi => maybeOwnedPi(pi, lease, all, rows));
 }
 interface LeaseEntry { file: string; lease: Lease }
 function registry(dir: string): LeaseEntry[] {
@@ -124,8 +126,9 @@ function registry(dir: string): LeaseEntry[] {
     const file = join(dir, n); return { file, lease: readLease(file) };
   });
 }
+const MOVE_LEASE = "confirm neither the recorded owner nor any child is still running, then move this lease out of the admission directory";
 function uncertainLease(file: string, detail: string): Error {
-  return new Error(`admission lease uncertain: ${file}: ${detail}; confirm neither the recorded owner nor any child is still running, then move this lease out of the admission directory`);
+  return new Error(`admission lease uncertain: ${file}: ${detail}; ${MOVE_LEASE}`);
 }
 async function leaseInventory(ctx: LanesCtx, entries: LeaseEntry[]): Promise<AdmissionProcess[]> {
   try { return await inventory(ctx); }
@@ -184,16 +187,27 @@ function checkUnrecordedChild({ file, lease }: LeaseEntry, all: Lease[], rows: A
   const age = now.getTime() - ownerStartMillis(lease);
   if (!(age > HOUR_MS) || uncertainPi(lease, all, rows)) throw uncertainLease(file, "dead owner with unrecorded child");
 }
-function leases(entries: LeaseEntry[], rows: AdmissionProcess[], ctx: LanesCtx): Lease[] {
+function leases(entries: LeaseEntry[], rows: AdmissionProcess[], ctx: LanesCtx): LeaseEntry[] {
   const all = entries.map(e => e.lease);
   for (const entry of entries) checkLegacyStart(entry, rows);
   return entries.flatMap(entry => {
     const { file, lease } = entry;
-    if (alive(lease.owner, rows)) return [lease];
+    if (alive(lease.owner, rows)) return [entry];
     if (!lease.child) checkUnrecordedChild(entry, all, rows, ctx.now());
-    else if (alive(lease.child, rows) || uncertainPi(lease, all, rows)) return [lease];
+    else if (alive(lease.child, rows) || uncertainPi(lease, all, rows)) return [entry];
     unlinkSync(file); return [];
   });
+}
+function duplicateLease({ file, lease }: LeaseEntry, entries: LeaseEntry[], rows: AdmissionProcess[]): Error {
+  const ownerLive = alive(lease.owner, rows);
+  const childLive = lease.child !== undefined && alive(lease.child, rows);
+  const owner = `owner pid ${lease.owner.pid} (${ownerLive ? "live" : "dead"})`;
+  const child = lease.child ? `child pid ${lease.child.pid} (${childLive ? "live" : "dead"})` : "child pid unrecorded";
+  const blocker = `already running in ${lease.cwd}: admission lease ${file} (${owner}, ${child})`;
+  if (ownerLive || childLive || !lease.child) return new Error(`${blocker}; ${MOVE_LEASE}`);
+  const all = entries.map(e => e.lease);
+  const pids = rows.filter(pi => maybeOwnedPi(pi, lease, all, rows)).map(pi => pi.pid);
+  return new Error(`${blocker}; ownership cannot be ruled out because of unlisted Pi processes (pids ${pids.join(", ")}); ${MOVE_LEASE}`);
 }
 export async function admit(ctx: LanesCtx, request: AdmissionRequest, beforeLaunch?: () => Promise<void>) {
   const dir = join(ctx.piAgentDir, "lanes-admission");
@@ -202,7 +216,10 @@ export async function admit(ctx: LanesCtx, request: AdmissionRequest, beforeLaun
     const owner = rows.find(r => r.pid === process.pid);
     if (!owner) throw new Error("admission controller identity unavailable");
     const active = leases(entries, rows, ctx); const pis = rows.filter(r => r.pi);
-    if (active.some(l => l.cwd === request.cwd) || pis.some(p => p.cwd === request.cwd)) throw new Error(`already running in ${request.cwd}`);
+    const blocker = active.find(({ lease }) => lease.cwd === request.cwd);
+    if (blocker) throw duplicateLease(blocker, entries, rows);
+    const pi = pis.find(p => p.cwd === request.cwd);
+    if (pi) throw new Error(`already running in ${request.cwd} (Pi pid ${pi.pid})`);
     const value: Lease = { version: 2, token: randomUUID(), owner: { pid: owner.pid, start: owner.start }, root: request.root, cwd: request.cwd, id: request.id, pool: request.pool,
       priorPi: pis.map(p => ({ pid: p.pid, start: p.start })) };
     const file = join(dir, `${value.token}.json`); store(file, value);

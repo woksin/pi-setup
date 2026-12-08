@@ -22,7 +22,7 @@ test("terminal auto detection is conservative and explicit backend wins", () => 
 });
 test("all terminal backends quote shell and AppleScript without executing a terminal", async () => {
   const calls: [string, string[]][] = []; const lines: string[] = [];
-  const ctx = laneCtx({ out: (s) => lines.push(s), run: async (cmd, args) => { calls.push([cmd, args]); return { code: 0, stdout: "", stderr: "", timedOut: false }; } });
+  const ctx = laneCtx({ out: (s) => lines.push(s), run: async (cmd, args) => { calls.push([cmd, args]); return { code: 0, stdout: cmd === "osascript" ? "launched\n" : "", stderr: "", timedOut: false }; } });
   const c = defaults(ctx.home, ctx.home); const cwd = `/tmp/a 'and "b`;
   const cmd = launchCommand(c, ctx.home, cwd, "L1", "/tmp/prompt", "pi-session", ctx.home);
   assert.ok(cmd.startsWith(`cd ${shellQuote(cwd)} && env -u PI_MCP_CONFIG_MODE PI_ORCH_ID=L1`));

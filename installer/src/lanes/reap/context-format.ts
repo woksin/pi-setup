@@ -4,6 +4,8 @@ import type { EvidenceContext, Signals } from "./signals.ts";
 
 export const HEADINGS = ["Goal", "Repository", "Worktree", "Branch", "HEAD", "Dirty files", "Issue claims",
   "Open PRs or candidates", "External work", "Next step", "User constraints", "Open items", "Launch prompt"];
+export const HANDOFF_FORMAT = `Use nonempty Markdown sections: ${HEADINGS.map(heading => `## ${heading}`).join(", ")}.
+Use a fenced JSON object (opening fence: \`\`\`json) under ## Snapshot.`;
 export interface Snapshot { head: string; paths: string[]; digest?: string; unpushed: string[]; repo?: string; worktree: string; branch?: string }
 export interface ContextFile { text: string; snapshot: Snapshot; mtime: number; digest: string }
 function sections(text: string): Map<string, string> {
@@ -16,7 +18,7 @@ function sections(text: string): Map<string, string> {
 }
 function snapshotSection(section: string | undefined): Snapshot {
   const json = section?.match(/^```json\s*\n([\s\S]*?)\n```\s*$/)?.[1];
-  if (!json) throw new Error("lane handoff requires a JSON Snapshot section");
+  if (!json) throw new Error(`lane handoff requires a JSON Snapshot section. ${HANDOFF_FORMAT}`);
   const snapshot = JSON.parse(json);
   if (!validSnapshot(snapshot)) throw new Error("lane handoff Snapshot invalid"); return snapshot;
 }
@@ -36,7 +38,7 @@ export function readContext(path: string): ContextFile {
   const stat = lstatSync(path); if (!stat.isFile()) throw new Error("lane handoff must be a regular file");
   const text = readFileSync(path, "utf8"); const parts = sections(text);
   for (const heading of HEADINGS) {
-    if (!parts.get(heading.toLowerCase())) throw new Error(`lane handoff missing ${heading}`);
+    if (!parts.get(heading.toLowerCase())) throw new Error(`lane handoff missing ${heading}. ${HANDOFF_FORMAT}`);
   }
   return { text, snapshot: snapshotSection(parts.get("snapshot")), mtime: stat.mtimeMs,
     digest: createHash("sha256").update(text).digest("hex") };

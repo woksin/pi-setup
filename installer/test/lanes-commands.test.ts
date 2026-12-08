@@ -42,7 +42,28 @@ test("send validates input, warns on unknown recipient and reads text, file and 
   assert.equal(await main(["send", "ALL", "hello", "-m", ""], ctx), 2);
   assert.equal(await main(["send", "../x", "hello", "-m", "body"], ctx), 2);
 });
-test("start handles print fallback, duplicate cwd, missing inputs and terminal failure", async () => {
+for (const explicitPrint of [false, true]) test(`start ${explicitPrint ? "allows explicit print" : "fails with instructions when auto falls back to print"}`, async () => {
+  const { ctx, home, lines, errors } = fixture(); await main(["init", home], ctx);
+  ctx.which = () => "/stub/pi-session";
+  const args = explicitPrint ? ["--terminal", "print"] : [];
+  assert.equal(await main(["start", "coordinator", ...args], ctx), explicitPrint ? 0 : 1);
+  assert.match(lines.at(-1)!, /^cd .*'run' 'L0'/);
+  if (explicitPrint) assert.deepEqual(errors, []);
+  else assert.match(errors.at(-1)!, /auto.*no supported backend.*nothing was launched.*run the printed command/i);
+});
+for (const code of [0, 1]) test(`start reports ${code ? "an osascript error" : "an unconfirmed Terminal.app launch"}`, async () => {
+  const { ctx, home, lines, errors } = fixture(); await main(["init", home], ctx);
+  ctx.platform = "darwin";
+  ctx.which = () => "/stub/pi-session";
+  const probe = ctx.run;
+  ctx.run = async (cmd, args) => cmd === "osascript"
+    ? { code, stdout: "", stderr: code ? "automation denied" : "", timedOut: false }
+    : probe(cmd, args);
+  assert.equal(await main(["start", "coordinator", "--terminal", "terminal-app"], ctx), 1);
+  assert.match(lines.at(-1)!, /^cd .*'run' 'L0'/);
+  assert.match(errors.at(-1)!, code ? /osascript.*automation denied/ : /terminal-app.*confirm launch/);
+});
+test("start handles configured print, duplicate cwd, missing inputs and terminal failure", async () => {
   const { ctx, home, lines, errors } = fixture(); await main(["init", home, "--terminal", "print"], ctx);
   assert.equal(await main(["start", "coordinator"], ctx), 0); assert.match(lines.at(-1)!, /^cd .*PI_ORCH_ID=L0.*'run' 'L0'/);
   assert.ok(errors.some((s) => /not found/.test(s)));
@@ -56,6 +77,27 @@ test("start handles print fallback, duplicate cwd, missing inputs and terminal f
   assert.equal(await main(["start", "coordinator", "--terminal", "iterm"], ctx), 1); assert.match(lines.at(-1)!, /'run' 'L0'/);
   const c = loadConfig(home); c.coordinator.prompt = "missing"; saveConfig(home, c);
   assert.equal(await main(["start", "coordinator"], ctx), 1);
+});
+const handoffHeadings = ["Goal", "Repository", "Worktree", "Branch", "HEAD", "Dirty files", "Issue claims",
+  "Open PRs or candidates", "External work", "Next step", "User constraints", "Open items", "Launch prompt", "Snapshot"];
+for (const missing of ["Goal", "Snapshot"]) test(`resume explains the required format when the ${missing} section is missing`, async () => {
+  const { ctx, home, errors } = fixture(); await main(["init", home], ctx);
+  const c = loadConfig(home);
+  c.lanes.push({ id: "L1", repo: "example/alpha", group: null, worktree: "lane", branch: "lane", prompt: "prompt.md" });
+  saveConfig(home, c);
+  const handoffs = join(home, ".state/handoffs"); mkdirSync(handoffs, { recursive: true });
+  writeFileSync(join(handoffs, "L1.md"), handoffHeadings.filter(h => h !== missing).map(h => `## ${h}\nnone`).join("\n"));
+  assert.equal(await main(["resume", "L1"], ctx), 1);
+  const message = errors.at(-1)!;
+  assert.match(message, missing === "Goal" ? /missing Goal/ : /JSON Snapshot section/);
+  for (const heading of handoffHeadings) assert.ok(message.includes(`## ${heading}`), heading);
+  assert.match(message, /fenced JSON/);
+});
+test("resume help shows the required handoff headings and Snapshot format", async () => {
+  const { ctx, lines } = fixture();
+  assert.equal(await main(["resume", "--help"], ctx), 0);
+  for (const heading of handoffHeadings) assert.ok(lines.join("\n").includes(`## ${heading}`), heading);
+  assert.match(lines.join("\n"), /fenced JSON/);
 });
 test("status is read-only, shows coordinator, missing worktrees, status and messages", async () => {
   const { ctx, home, lines } = fixture(); await main(["init", home], ctx);

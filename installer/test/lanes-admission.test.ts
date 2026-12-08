@@ -27,12 +27,20 @@ test("lease child registration works; unrelated Pi processes do not block other 
   await lease.child(20);
   rows.push(pi(30, "/elsewhere", 20), pi(31, "/extra", 20));
   const other = await admit(ctx, { ...request, cwd: "/new", id: "L2" }); 
-  await assert.rejects(admit(ctx, { ...request, cwd: "/extra", id: "L3" }), /already running/);
+  await assert.rejects(admit(ctx, { ...request, cwd: "/extra", id: "L3" }), /already running in \/extra.*pid 31\b/);
   rows.splice(0); await other.release(); await lease.release();
 });
 test("duplicate canonical cwd, malformed inventory and leases fail closed", async () => {
   const { ctx, request } = setup(); const lease = await admit(ctx, request);
-  await assert.rejects(admit(ctx, request), /already running/);
+  const dir = join(ctx.piAgentDir, "lanes-admission"); const file = join(dir, readdirSync(dir)[0]);
+  await assert.rejects(admit(ctx, request), (error: Error) => {
+    assert.match(error.message, /already running/);
+    assert.ok(error.message.includes(file));
+    assert.ok(error.message.includes(`owner pid ${process.pid} (live)`));
+    assert.match(error.message, /child pid unrecorded/);
+    assert.match(error.message, /move this lease out/);
+    return true;
+  });
   ctx.admissionInventory = async () => [];
   await assert.rejects(admit(ctx, { ...request, cwd: "/new" }), /identity/);
   ctx.admissionInventory = async () => [owner]; await lease.release();
@@ -64,7 +72,14 @@ for (const [scenario, rows] of [
 test("a reused owner PID does not release a lease with a live recorded child", async () => {
   const f = setup([{ ...oldOwner, start: "reused", ppid: 1, pi: false }, { ...oldChild, ppid: 1, pi: false }]);
   const file = oldLease(f, oldChild);
-  await assert.rejects(admit(f.ctx, f.request), /already running/);
+  await assert.rejects(admit(f.ctx, f.request), (error: Error) => {
+    assert.match(error.message, /already running/);
+    assert.ok(error.message.includes(file));
+    assert.match(error.message, /owner pid 999 \(dead\)/);
+    assert.match(error.message, /child pid 998 \(live\)/);
+    assert.match(error.message, /move this lease out/);
+    return true;
+  });
   const next = await admit(f.ctx, { ...f.request, cwd: "/new" });
   assert.ok(existsSync(file));
   await next.release();
@@ -116,13 +131,23 @@ for (const scenario of ["Pi in its cwd", "unattributed Pi"] as const) test(`dead
   assert.ok(existsSync(file));
 });
 test("unattributed reparented Pi retains its lease even after its cwd changes", async () => {
-  const rows: AdmissionProcess[] = []; const { ctx, request } = setup(rows); const lease = await admit(ctx, request);
+  const rows: AdmissionProcess[] = [pi(199)]; const { ctx, request } = setup(rows); const lease = await admit(ctx, request);
   rows.push({ pid: 201, ppid: process.pid, start: "wrapper", pi: false }); await lease.child(201);
-  rows.splice(0, 1, pi(202, "/changed"));
+  rows.splice(1, 1, pi(202, "/changed"), pi(203, "/another"));
   await assert.rejects(lease.release(), /cleanup uncertain/);
   const dir = join(ctx.piAgentDir, "lanes-admission"); const file = join(dir, readdirSync(dir)[0]);
   const persisted = JSON.parse(readFileSync(file, "utf8")); persisted.owner.pid = 998; writeFileSync(file, JSON.stringify(persisted));
-  await assert.rejects(admit(ctx, request), /already running/);
+  await assert.rejects(admit(ctx, request), (error: Error) => {
+    assert.match(error.message, /already running/);
+    assert.ok(error.message.includes(file));
+    assert.match(error.message, /owner pid 998 \(dead\)/);
+    assert.match(error.message, /child pid 201 \(dead\)/);
+    assert.match(error.message, /ownership cannot be ruled out.*unlisted Pi.*\b202\b.*\b203\b/);
+    assert.doesNotMatch(error.message, /\b199\b/);
+    assert.match(error.message, /confirm neither.*move this lease out/);
+    return true;
+  });
+  assert.ok(existsSync(file));
 });
 test("failed preparation does not leak a pending reservation", async () => {
   const { ctx, request } = setup();
