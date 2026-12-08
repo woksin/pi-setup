@@ -95,7 +95,9 @@ def check_disk(runner, root=None, **_):
         result.append(finding('disk', 'warn' if size else 'info',
                               f'Sampled reclaimable bins: {size / GIB:.2f} GiB in {len(rows)} checkouts; '
                               f'skips: {reasons or "none"}',
-                              'Bounded estimate; only idle, untracked bins qualify. obj is kept.',
+                              'Bounded estimate; only idle, untracked bins qualify. '
+                              + ('obj is included (disk.bin_sweep_include_obj).' if sweep['include_obj_enabled']()
+                                 else 'obj is kept.'),
                               '~/.pi/agent/bin/pi-cleanup --only bins --apply'))
     return result
 
