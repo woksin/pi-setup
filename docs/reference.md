@@ -83,6 +83,26 @@ Train shipping reads `.pi/trains/config.json`. Configure `gateComponents` by exa
 
 Each component needs a unique nonempty `id`, `kind` (`build` or `test`) and a case-insensitive regex `label`. Only passed, verified, clean records for the exact HEAD count. Integration is never Tier 1. Missing or incomplete Tier 1 evidence always blocks shipping (fail closed; the former `requireGate` key is an accepted no-op, "always on"). Iterate-profile records never count. `Cratis/Chronicle` has a built-in component set (`agent/lib/train-gate-defaults.json`, from Chronicle's CI: a Release build and the non-integration specs; label the Release build phase `<train>-t1-build` (or `tier1 release`) and the spec phases `<train>-t1-<project>` (or `tier1 specs`), as Chronicle trains already do), which a `gateComponents` entry in the config replaces. Without any component list for the repository, shipping fails closed; `pi-train ship --allow-unconfigured-gate` overrides that, logs a warning and accepts any verified clean build/test. Ledger records need no new fields. Gate estimates prefer the median of at least three measured clean passing chains, otherwise the sum of per-kind build/test p90s; integration is excluded.
 
+To opt in to path-scoped Tier 1, add `gatePathPolicies` to the user train config (`${PI_TRAIN_DIR:-~/.pi/trains}/config.json`). Policies are keyed by repository (case-insensitive) and are not supplied by the built-in defaults:
+
+```json
+{
+  "gateComponents": { "acme/widget": [ { "id": "full", "kind": "test", "label": "tier1" } ] },
+  "gatePathPolicies": {
+    "acme/widget": [
+      { "id": "docs", "paths": ["docs/**", "*.md"],
+        "components": [ { "id": "docs-lint", "kind": "test", "label": "tier1 docs" } ] }
+    ]
+  }
+}
+```
+
+Patterns are case-sensitive POSIX paths relative to the repository root. `*` matches zero or more characters (including a leading dot) and `?` matches one; neither crosses `/`. A whole-segment `**/` matches zero or more directories, and a trailing `/**` matches one or more segments (`docs/**` matches `docs/a` but not `docs`). Other characters are literal. Patterns must contain at least one literal character, so `*`, `**` and `**/*` are invalid. Leading or trailing `/`, empty segments, `.` and `..` segments, backslashes, control characters, and `[ ] { } !` are not allowed.
+
+Ship resolves the fetched remote-tracking base to a commit, verifies it is an ancestor, and lists changed paths with `git diff --name-only --no-renames --ignore-submodules=none -z <base-sha> <manifest-head> --`. Both sides of a move count. A path policy is selected only when the diff is nonempty and every changed path matches exactly that one policy. A path matching multiple policies, malformed policy configuration, an unverified or behind base (even with `--allow-behind`), or an unavailable or unreadable diff blocks shipping.
+
+An empty diff, paths outside the allowlists, or paths spread across policies fall back only to the explicitly configured repository-wide `gateComponents` set (built-in or user). Without that set, ship blocks. `--allow-unconfigured-gate` does not apply when the repository has path policies. The evidence rules are unchanged for the selected component set, and reviewer notes include a `Tier 1 policy:` line naming the selection. The status ETA still uses the repository-wide set.
+
 | Tool | Purpose | Help | Source |
 |---|---|---|---|
 | `pi-train` | Manages a release train: fold several PRs into one branch, check status and ship it. See [Release trains](../README.md#release-trains). | `pi-train --help` | [source](../agent/bin/pi-train) |

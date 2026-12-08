@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { main, realContext } from './pi-train.mjs';
 import { cancellable, isBot, RUN_FIELDS } from './train-gh.mjs';
-import { loadManifest, manifestPath, repoKey, listManifests, saveManifest, withManifestLock } from './train-manifest.mjs';
+import { loadManifest, manifestPath, repoKey, listManifests, saveManifest, slug, withManifestLock } from './train-manifest.mjs';
 import { copyBullets, extractBullets, renderNotes } from './train-notes.mjs';
 import { shipLabel } from './train-ship-pr.mjs';
 import { publish } from './publisher.ts';
@@ -33,7 +33,7 @@ async function setup(t: any, init = true, repo = REPO) {
   const output: string[] = [], errors: string[] = [], calls: any[] = [];
   const state = { pr: prFixture() as any, runs: [runFixture()] as any[], branchExists: init, head: BASE,
     mergeHead: MERGE, fetched: SHA, ancestor: false, conflict: false, dirty: false, onBranch: TRAIN, defaultBranch: 'main',
-    openPRs: [] as any[], failBefore: '', failAfter: '', closed: 0, comments: 0, merges: 0, aborts: 0,
+    openPRs: [] as any[], diffPaths: [] as string[], failBefore: '', failAfter: '', closed: 0, comments: 0, merges: 0, aborts: 0,
     raw: [] as string[][], localBranches: {} as Record<string, string>, branchPR: true, unknownAncestor: false, checkedOut: true, trainPR: null as any, creates: 0, edits: 0, pushes: 0, remoteHead: '', candidates: {} as Record<string, number>, failCandidates: false, wtBranch: '' };
   const env = { HOME: root, USER: 'me', PI_TRAIN_DIR: join(root, 'store') };
   const path = manifestPath(env, repo, TRAIN);
@@ -103,7 +103,7 @@ async function setup(t: any, init = true, repo = REPO) {
       if (args[1] === '--show-current') return ok(state.onBranch);
       state.branchExists = true; return ok();
     },
-    'rev-parse': (args: string[]) => ok(args[1] === 'FETCH_HEAD' ? state.fetched : state.head),
+    'rev-parse': (args: string[]) => ok(args[1] === '--verify' ? `${BASE}\n` : args[1] === 'FETCH_HEAD' ? state.fetched : state.head),
     'ls-remote': (args: string[]) => args.at(-1) === `refs/heads/${TRAIN}`
       ? ok(state.remoteHead ? `${state.remoteHead}\trefs/heads/${TRAIN}\n` : '') : ok(`${state.fetched}\trefs/heads/fix/widget\n`),
     status: () => ok(state.dirty ? ' M dirty' : ''),
@@ -112,7 +112,7 @@ async function setup(t: any, init = true, repo = REPO) {
       if (state.unknownAncestor) return bad('unknown object', 128);
       return state.ancestor ? ok() : bad();
     },
-    diff: () => ok('conflicted.txt'),
+    diff: (args: string[]) => args.includes('--diff-filter=U') ? ok('conflicted.txt') : ok(state.diffPaths.map(path => `${path}\0`).join('')),
     merge: (args: string[]) => {
       if (args[1] === '--abort') { state.aborts++; return ok(); }
       if (state.conflict) return bad('conflict');
@@ -1000,6 +1000,77 @@ for (const userOverride of [false, true]) {
     assert.equal(await f.invoke('ship', '--label', 'patch', '--dry-run'), 0, f.errors.join('\n'));
   });
 }
+
+const docsPolicy = { id: 'docs', paths: ['docs/**'], components: [
+  { id: 'docs-lint', kind: 'test', label: 'tier1 docs lint' },
+  { id: 'docs-build', kind: 'build', label: 'tier1 docs build' },
+] };
+
+async function readyForDocsPolicy(t: any) {
+  const f = await setup(t);
+  f.state.branchPR = false; f.state.runs = []; f.state.localBranches['fix/docs'] = SHA;
+  assert.equal(await f.invoke('fold', 'fix/docs'), 0, f.errors.join('\n'));
+  await writeFile(join(f.ctx.env.PI_TRAIN_DIR, 'config.json'), JSON.stringify({ gatePathPolicies: { [REPO]: [docsPolicy] } }));
+  f.state.diffPaths = ['docs/guide.md'];
+  return f;
+}
+
+async function assertNoShipEffects(f: Fixture, before: { comments: number; calls: number }) {
+  assert.equal(f.state.pushes, 0);
+  assert.equal(f.state.creates, 0);
+  assert.equal(f.state.edits, 0);
+  assert.equal(f.state.comments, before.comments);
+  const calls = f.calls.slice(before.calls);
+  assert.ok(!calls.some(call => call.command === 'git' && call.args[2] === 'push'));
+  assert.ok(!calls.some(call => call.command === 'gh' && call.args[0] === 'pr'));
+  await assert.rejects(readFile(join(f.manifest.worktree, '.ai-work', 'trains', slug(TRAIN), 'pr-body.md')), { code: 'ENOENT' });
+}
+
+test('ship uses path-scoped Tier 1 evidence for an in-scope train and records the policy in reviewer notes', async t => {
+  const f = await readyForDocsPolicy(t);
+  await seedTier1(f, MERGE, docsPolicy.components);
+  assert.equal(await f.invoke('ship', '--label', 'patch'), 0, f.errors.join('\n'));
+  assert.equal(f.state.pushes, 1);
+  assert.ok(f.state.trainPR.comments.some((comment: { body: string }) => comment.body.includes('Tier 1 policy: path policy docs')));
+});
+
+test('ship refuses missing path-scoped evidence before writing files, pushing or mutating a PR', async t => {
+  const f = await readyForDocsPolicy(t);
+  await seedTier1(f, MERGE, docsPolicy.components.slice(0, 1));
+  const before = { comments: f.state.comments, calls: f.calls.length };
+  assert.equal(await f.invoke('ship', '--label', 'patch'), 1);
+  assert.match(f.errors.at(-1)!, /\(path policy docs\): missing docs-build/);
+  await assertNoShipEffects(f, before);
+});
+
+for (const [reason, configure, code, error] of [
+  ['mixed paths with no fallback', (f: Fixture) => f.state.diffPaths.push('src/widget.js'), 1, /does not apply when path policies are configured/],
+  ['a behind base', (f: Fixture) => { f.state.ancestor = false; }, 1, /run `pi-train sync-base`/],
+  ['an unavailable diff', (f: Fixture) => {
+    const run = f.ctx.run;
+    f.ctx.run = async (command, args) => command === 'git' && args[2] === 'diff' ? bad('unavailable', 128) : run(command, args);
+  }, 2, /cannot compute train diff/],
+] as const) {
+  test(`ship refuses ${reason} before side effects even with overrides`, async t => {
+    const f = await readyForDocsPolicy(t);
+    configure(f);
+    await seedTier1(f, MERGE, docsPolicy.components);
+    const before = { comments: f.state.comments, calls: f.calls.length };
+    assert.equal(await f.invoke('ship', '--label', 'patch', '--allow-unconfigured-gate', '--allow-behind'), code);
+    assert.match(f.errors.at(-1)!, error);
+    await assertNoShipEffects(f, before);
+  });
+}
+
+test('ship ignores another repository’s valid path policies and retains the legacy override without diffing', async t => {
+  const f = await readyToShip(t, true);
+  await writeFile(join(f.ctx.env.PI_TRAIN_DIR, 'config.json'), JSON.stringify({ gatePathPolicies: { 'other/repo': [docsPolicy] } }));
+  const before = f.calls.length;
+  assert.equal(await f.invoke('ship', '--allow-unconfigured-gate'), 0, f.errors.join('\n'));
+  assert.match(f.errors.join('\n'), /--allow-unconfigured-gate: no gateComponents for acme\/widget/);
+  assert.equal(f.state.pushes, 1);
+  assert.ok(!f.calls.slice(before).some(call => call.command === 'git' && (call.args[2] === 'diff' || call.args[3] === '--verify')));
+});
 
 test('ship creates a PR, aggregates notes, links items and is idempotent', async t => {
   const f = await readyToShip(t);
