@@ -55,12 +55,15 @@ sed -i '' -e 's#"/opt/homebrew/bin/cs-mcp"#"cs-mcp"#' agent/mcp-adapter.json
 # per-session resume checks point at local scripts: not shared
 jq 'del(.resumeChecks)' "$PI/context-budget.json" > agent/context-budget.json
 # local packages -> their public npm packages; deduplicated, order kept
-jq 'del(.deviceId, .lastChangelogVersion)
-  | .packages |= (map(if test("^\\./local-packages/pi-(jobs|recover|orch)$") then "npm:@woksin/" + ltrimstr("./local-packages/")
-                      elif test("context-budget") then "npm:@woksin/pi-context-budget"
-                      else . end)
+# Entries are strings or {source, ...} objects (for example a package with an extensions filter).
+jq 'def remap: if test("^\\./local-packages/pi-(jobs|recover|orch)$") then "npm:@woksin/" + ltrimstr("./local-packages/")
+                elif test("context-budget") then "npm:@woksin/pi-context-budget"
+                else . end;
+  def src: if type == "object" then .source else . end;
+  del(.deviceId, .lastChangelogVersion)
+  | .packages |= (map(if type == "string" then remap elif type == "object" and (.source | type) == "string" then .source |= remap else . end)
                   | . + ["npm:@woksin/pi-orch"]
-                  | reduce .[] as $p ([]; if any(.[]; . == $p) then . else . + [$p] end))' "$PI/settings.json" > agent/settings.json
+                  | reduce .[] as $p ([]; if any(.[]; src == ($p | src)) then . else . + [$p] end))' "$PI/settings.json" > agent/settings.json
 jq '{name, private, dependencies}' "$PI/npm/package.json" > agent/npm-package.json
 
 for s in ai-work-lifecycle github-issue-hygiene dev-machine-performance report-setup-issue sol-loop ci-and-pushing shipping-trains; do
