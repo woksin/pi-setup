@@ -1,5 +1,6 @@
 """Bounded, streamed dry-run planning and conservative temporary-directory cleanup."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -326,6 +327,71 @@ class DryBudgetTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cleanup.main(['--apply', '--only', 'bins', '--roots', root, '--budget', '.001',
                                            '--bins-step-seconds', '0']), 0)
+
+
+class CacheApplyBudgetTests(unittest.TestCase):
+    def test_slow_cache_command_stops_its_process_group_and_keeps_partial_results(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            lock = root / 'child.lock'
+            child_code = ('import fcntl, time\n'
+                          f'with open({str(lock)!r}, "w") as lock:\n'
+                          '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+                          '    lock.write("ready")\n'
+                          '    lock.flush()\n'
+                          '    time.sleep(10)\n')
+            for name, code in (('yarn', 'pass\n'), ('npm', 'import subprocess, sys\n'
+                                f'subprocess.run([sys.executable, "-c", {child_code!r}])\n')):
+                tool = root / name
+                tool.write_text(f'#!{sys.executable}\n{code}')
+                tool.chmod(0o700)
+
+            stack.enter_context(patch.dict(os.environ, HOME=work, LANE_STATUS_DIR=work,
+                                           PI_RETAIN_DIR=str(root / 'retain')))
+            stack.enter_context(patch.dict(cleanup.ENV, PATH=work))
+            for target, value in (('LOG_DIR', work), ('LOCK_FILE', str(root / 'cleanup.lock')),
+                                  ('SESSIONS_DIR', str(root / 'sessions')), ('TMP_ROOTS', [])):
+                stack.enter_context(patch.object(cleanup, target, value))
+            for target, value in (('discover', []), ('docker_running', False),
+                                  ('take_snapshot', cleanup.PathSet([])), ('extend_path', None)):
+                stack.enter_context(patch.object(cleanup, target, return_value=value))
+            stack.enter_context(patch.object(cleanup, 'which',
+                                            side_effect=lambda name: str(root / name) if (root / name).is_file() else None))
+            handoff = root / 'old-handoff.md'
+            handoff.write_text('handoff')
+            info = handoff.stat()
+            folder = {'files': 1, 'bytes': info.st_size, 'kept': 0,
+                      'rows': [{'path': str(handoff), 'size': info.st_size, 'mtime': info.st_mtime, 'action': 'remove'}]}
+            stack.enter_context(patch.object(cleanup, 'plan_handoffs', return_value={'folders': [folder]}))
+            out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            err = stack.enter_context(contextlib.redirect_stderr(FlushBuffer()))
+            before = time.monotonic()
+            code = cleanup.main(['--apply', '--only', 'caches,handoffs', '--roots', work, '--json',
+                                 '--caches-step-seconds', '1'])
+            elapsed = time.monotonic() - before
+            self.assertGreaterEqual(elapsed, .9)
+            self.assertLess(elapsed, 3)
+            self.assertEqual(code, 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report['incomplete'], ['caches'])
+            self.assertFalse(handoff.exists())
+            self.assertEqual(report['steps']['handoffs']['totals']['deleted'], 1)
+            rows = {row['name']: row for row in report['steps']['caches']['items']}
+            self.assertEqual(rows['yarn cache']['result'], 'ok')
+            self.assertTrue(rows['npm cache']['incomplete'])
+            self.assertTrue(any('npm cache' in milestone for milestone in err.flushed))
+            self.assertEqual(lock.read_text(), 'ready')
+            with lock.open() as stream:
+                # A killed descendant may still be exiting when its parent has been reaped.
+                until = time.monotonic() + .5
+                while True:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= until:
+                            self.fail('cache command descendant still holds the lock')
+                        time.sleep(.01)
 
 
 class RemoteRefTests(RepoFixture):
