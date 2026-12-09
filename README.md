@@ -317,7 +317,10 @@ after `--dev-image-age-days` (default 2, by last tag time) unless a tracked Dock
 checkout names them; a reference without a literal tag (no tag, `:latest`, a variable) protects every tag of that repository, a digest
 reference protects that image, and the same guard applies to the general `--image-age-days` rule; a failed scan,
 an unreadable pin file, an unknown tag time or a docker error keeps everything.
-`PI_CLEANUP_TIMING=1` prints planning milestones to stderr even without a terminal.
+Progress prints to stderr, including with `--json`. Under `--apply`, the caches step has its own
+planning and removal deadline (`--caches-step-seconds`, default 1200). On expiry it reports
+partial results and continues to the next step. The separate `--apply --budget` setting
+limits only the temporary-directory sweep within caches.
 The caches step also lists stale, user-owned `pisync.*` and `gr-stage-ui*` directories
 under `/tmp` and `/private/tmp`, deduplicating their aliases. `--apply` removes only
 real directories older than two hours, after fresh open-file/cwd and fixture-lock

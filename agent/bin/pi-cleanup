@@ -131,6 +131,7 @@ import tempfile
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 
 # ----------------------------------------------------------------------------
@@ -210,11 +211,45 @@ ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GH_PROMP
            GH_NO_UPDATE_NOTIFIER="1", LC_ALL="C")
 
 _progress_t0 = time.time()
+CACHE_DEADLINE = ContextVar("cache_deadline", default=None)
 
 
 def progress(msg: str) -> None:
-    if sys.stderr.isatty() or os.environ.get("PI_CLEANUP_TIMING") == "1":
-        print(f"[{time.time() - _progress_t0:6.1f}s] {msg}", file=sys.stderr, flush=True)
+    print(f"[{time.time() - _progress_t0:6.1f}s] {msg}", file=sys.stderr, flush=True)
+
+
+class CacheDeadlineExpired(Exception):
+    pass
+
+
+def check_cache_deadline():
+    deadline = CACHE_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline.end:
+        raise CacheDeadlineExpired()
+
+
+def cache_items(items):
+    for item in items:
+        check_cache_deadline()
+        yield item
+
+
+def run_cache_command(args, cwd, timeout, env, deadline):
+    """Cap even helper probes by the step, and kill descendants that still hold our pipes."""
+    check_cache_deadline()
+    with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", stdin=subprocess.DEVNULL, env=env,
+                          start_new_session=True) as process:
+        try:
+            remaining = deadline.end - time.monotonic()
+            out, err = process.communicate(timeout=min(timeout, remaining))
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        return process.returncode, out, err
 
 
 def run(args, cwd=None, timeout=60, detach=False, env=None, keep_partial=False):
@@ -222,11 +257,15 @@ def run(args, cwd=None, timeout=60, detach=False, env=None, keep_partial=False):
     command_env = env or ENV
     if DRY_WORKER and os.path.basename(args[0]) == "git":
         command_env = {**command_env, "GIT_OPTIONAL_LOCKS": "0"}
+    deadline = CACHE_DEADLINE.get()
     try:
+        if deadline is not None:
+            return run_cache_command(args, cwd, timeout, command_env, deadline)
         r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, errors="replace",
                            timeout=timeout, stdin=subprocess.DEVNULL, env=command_env, start_new_session=detach)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired as error:
+        check_cache_deadline()
         # communicate() collects stdout incrementally; TimeoutExpired retains it as bytes
         # even in text mode. Only discovery opts in to consuming incomplete output.
         out = error.stdout or "" if keep_partial else ""
@@ -237,6 +276,17 @@ def run(args, cwd=None, timeout=60, detach=False, env=None, keep_partial=False):
         return 127, "", f"{args[0]}: not found"
     except OSError as e:
         return 126, "", str(e)
+
+
+def cache_rmtree(path):
+    """Run a recursive removal under the cache watchdog without changing rmtree's symlink checks."""
+    if CACHE_DEADLINE.get() is None:
+        shutil.rmtree(path)
+        return
+    code = "import shutil, sys\ntry:\n shutil.rmtree(sys.argv[1])\nexcept OSError as error:\n sys.exit(str(error))"
+    rc, _, err = run([sys.executable, "-I", "-c", code, path], timeout=float("inf"))
+    if rc:
+        raise OSError(err.rstrip())
 
 
 def git(args, cwd, timeout=60, detach=False):
@@ -325,8 +375,8 @@ def take_snapshot() -> PathSet:
     """All cwds and open files of visible processes, excluding this process and its children."""
     me = os.getpid()
     with ThreadPoolExecutor(2) as ex:
-        f_all = ex.submit(run, ["lsof", "-nP", "-FpRn"], None, 120)
-        f_cwd = ex.submit(run, ["lsof", "-nP", "-d", "cwd", "-FpRn"], None, 60)
+        f_all = ex.submit(copy_context().run, run, ["lsof", "-nP", "-FpRn"], None, 120)
+        f_cwd = ex.submit(copy_context().run, run, ["lsof", "-nP", "-d", "cwd", "-FpRn"], None, 60)
         results = [f_all.result(), f_cwd.result()]
     paths: set = set()
     cwds: set = set()
@@ -1576,7 +1626,7 @@ def tree_usage(vd: str, stop_at=None):
 
     newest, total = 0.0, 0
     for dp, dns, fns in os.walk(vd, onerror=onerror, followlinks=False):
-        for name in [None] + dns + fns:
+        for name in cache_items([None] + dns + fns):
             p = dp if name is None else os.path.join(dp, name)
             try:
                 st = os.lstat(p)
@@ -1609,7 +1659,7 @@ def nuget_valid_versions(idp: str, names):
     .nupkg.metadata, and parse as a NuGet version. Anything else is ignored (never ranked,
     never deleted)."""
     out = []
-    for v in names:
+    for v in cache_items(names):
         if v.startswith(".") or nuget_version_key(v) is None:
             continue
         vd = os.path.join(idp, v)
@@ -1692,12 +1742,17 @@ def plan_nuget_trim(ctx: Ctx):
     cutoff = ctx.now - nuget_unused_days(ctx.args) * 86400
     keep = getattr(ctx.args, "nuget_keep_versions", 0)
     cands, kept_local, local_bytes, cand_bytes = [], 0, 0, 0
+    last_progress = time.monotonic()
     try:
         root_real = nuget_packages_dir()
         ids = sorted(os.listdir(nuget_packages_dir()))
     except OSError:
         return cands, kept_local, local_bytes, cand_bytes
-    for pid in ids:
+    for checked, pid in enumerate(cache_items(ids), 1):
+        now = time.monotonic()
+        if ctx.deadline and now - last_progress >= 15:
+            progress(f"caches: nuget package IDs checked={checked - 1} candidates={len(cands)}")
+            last_progress = now
         idp = os.path.join(nuget_packages_dir(), pid)
         try:
             if not statmod.S_ISDIR(os.lstat(idp).st_mode):
@@ -1743,7 +1798,7 @@ def find_nuget_trash(root_real: str):
         ids = os.listdir(nuget_packages_dir())
     except OSError:
         return found
-    for pid in ids:
+    for pid in cache_items(ids):
         idp = os.path.join(nuget_packages_dir(), pid)
         try:
             if not statmod.S_ISDIR(os.lstat(idp).st_mode):
@@ -1751,7 +1806,7 @@ def find_nuget_trash(root_real: str):
             names = os.listdir(idp)
         except OSError:
             continue
-        for n in names:
+        for n in cache_items(names):
             m = NUGET_TRASH_RE.fullmatch(n)
             if not m or pid_alive(int(m.group(2))):
                 continue
@@ -1774,18 +1829,22 @@ def trash_remove(vd: str, cutoff=None):
     rename the dir's timestamps are re-scanned and the version is skipped if anything is newer
     than `cutoff` or the scan had errors. A tiny window between that re-scan and the rename
     remains; it is accepted because atime older than --nuget-age-days means the version
-    has not been used for that long. Returns 'deleted', 'skipped' or 'failed: ...'."""
+    has not been used for that long. If trash removal times out, the next run can recover
+    the hidden sibling; the live package path is already gone atomically."""
     if cutoff is not None:
         newest, _, ok = tree_usage(vd, stop_at=cutoff)
         if not ok or newest >= cutoff:
             return "skipped"
     trash = os.path.join(os.path.dirname(vd), f".{os.path.basename(vd)}.pi-cleanup-trash-{os.getpid()}")
+    check_cache_deadline()
     try:
         os.rename(vd, trash)
     except OSError:
         return "skipped"
     try:
-        shutil.rmtree(trash)
+        cache_rmtree(trash)
+    except CacheDeadlineExpired:
+        return "quarantined"
     except Exception as e:
         return f"failed: {trash}: {str(e)[:100]}"
     return "deleted"
@@ -2136,11 +2195,15 @@ def iter_tmp(ctx, sweep=None):
                            "action": "skip", "reason": TMP_APPLY_BUDGET_REASON}
 
     for root in dict.fromkeys(tmp_roots()):
+        if not ctx.ready():
+            return
         try:
             names = sorted(os.listdir(root))
         except OSError:
             continue
         yield from entries(root, names)
+    if not ctx.ready():
+        return
     clones = tmp_clone_roots()
     lines = command_lines() if clones and (sweep is None or sweep.ready()) else None
     for root in clones:
@@ -2169,6 +2232,7 @@ def apply_dotnet_tmp(item):
     if reason:
         item.update(action="skip", reason=reason)
         return
+    check_cache_deadline()
     try:
         os.unlink(path)
         item["result"] = "removed"
@@ -2197,9 +2261,10 @@ def apply_tmp(ctx, item):
     elif clone and command_mentions(path):
         item.update(action="skip", reason="a process command line references it")
     else:
+        check_cache_deadline()
         try:
             if statmod.S_ISDIR(os.lstat(path).st_mode):
-                shutil.rmtree(path)
+                cache_rmtree(path)
             else:
                 os.unlink(path)
             item["result"] = "removed"
@@ -2264,7 +2329,7 @@ def protect_cache_items(items):
             if key not in item or (key == "paths" and item.get("scheduled_trim")):
                 continue
             allowed = []
-            for value in item[key]:
+            for value in cache_items(item[key]):
                 path = value if key == "paths" else value["path" if key == "files" else "repo"]
                 reason = prune_retention(path) if key == "repos" else retained_reason(path)
                 if reason:
@@ -2277,26 +2342,45 @@ def protect_cache_items(items):
     items.extend(skips)
 
 
-def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
-    """Plan items; scheduled runs consume each item before planning the next."""
-    items = []
+def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None, items=None):
+    """Apply runs consume each item before planning the next."""
+    if items is None:
+        items = []
 
     def add(entry):
-        batch = {"items": [entry]}
-        if consume and ctx.ready() and entry["action"] == "run":
-            consume(batch)
-        items.extend(batch["items"])
+        items.append(entry)
+        if consume and entry["action"] == "run":
+            deadline_reason = TMP_APPLY_BUDGET_REASON if "tmp_path" in entry else "step deadline"
+            if not ctx.ready():
+                entry.update(action="skip", reason=deadline_reason)
+                return entry
+            batch = {"items": [entry]}
+            try:
+                consume(batch)
+            except CacheDeadlineExpired:
+                entry["incomplete"] = True
+                raise
+            finally:
+                items.extend(batch["items"][1:])
+            if entry["action"] == "run" and "result" not in entry and not ctx.ready():
+                entry.update(action="skip", reason=deadline_reason)
         return entry
+
+    def stage(label):
+        if consume:
+            progress(f"caches: {label}")
 
     def item(name, action, reason=None, **kw):
         return add({"name": name, "action": action, "reason": reason, **kw})
 
     if not ctx.ready():
         return {"items": items}
+    stage("pi session gzip")
     cands, open_skipped = plan_session_gzip(ctx)
     item("pi session gzip", "run" if cands else "skip", None if cands else "nothing old enough",
          files=cands, note=f"{open_skipped} open files skipped" if open_skipped else None)
-    if include_tmp:
+    if include_tmp and ctx.ready():
+        stage("temporary directories")
         sweep = ctx.tmp_sweep = TmpApplySweep(ctx) if consume else None
         for entry in iter_tmp(ctx, sweep):
             if sweep is not None:
@@ -2305,13 +2389,11 @@ def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
                 if entry["action"] == "skip" and entry["reason"] != TMP_APPLY_BUDGET_REASON:
                     sweep.record(entry)
             add(entry)
-            if sweep is not None and entry["action"] == "run" and "result" not in entry:
-                # The scheduled step deadline can run out before apply_caches reaches this item.
-                entry.update(action="skip", reason=TMP_APPLY_BUDGET_REASON)
 
     if not ctx.ready():
         return {"items": items}
     # a. go (GOCACHE from env or the macOS default; `go env` is not run)
+    stage("go build cache")
     if not which("go"):
         item("go build cache", "skip", "go not on PATH")
     else:
@@ -2332,6 +2414,7 @@ def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
     if not ctx.ready():
         return {"items": items}
     # b. nuget
+    stage("nuget caches and packages")
     if not which("dotnet"):
         item("nuget", "skip", "dotnet not on PATH")
     else:
@@ -2347,13 +2430,16 @@ def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
             item("nuget packages trim", "skip", trim_busy)
             cands, trash = [], []
         else:
-            if ctx.deadline:
+            rotating = ctx.args.scheduled and ctx.deadline is not None
+            if rotating:
                 cands, kept_local, local_bytes, cand_bytes = [], 0, 0, 0
             else:
+                stage("planning nuget packages trim")
                 cands, kept_local, local_bytes, cand_bytes = plan_nuget_trim(ctx)
-            trash = [] if ctx.deadline else find_nuget_trash(nuget_packages_dir())
-            item("nuget packages trim", "run" if ctx.deadline or cands or trash else "skip", None if ctx.deadline or cands or trash else "nothing old enough",
-                 **({"scheduled_trim": True} if ctx.deadline else {}),
+            trash = [] if rotating else find_nuget_trash(nuget_packages_dir())
+            eligible = rotating or cands or trash
+            item("nuget packages trim", "run" if eligible else "skip", None if eligible else "nothing old enough",
+                 **({"scheduled_trim": True} if rotating else {}),
                  paths=cands, size=cand_bytes, trash=len(trash),
                  note=f"{kept_local} local/other-source versions never touched ({human(local_bytes)})"
                       + (f"; {len(trash)} leftover trash dirs to recover" if trash else ""))
@@ -2361,17 +2447,24 @@ def plan_caches(ctx: Ctx, checkouts, include_tmp=True, consume=None):
         return {"items": items}
     # c. yarn / npm
     for tool, cmd in (("yarn", ["yarn", "cache", "clean"]), ("npm", ["npm", "cache", "clean", "--force"])):
+        check_cache_deadline()
+        stage(f"{tool} cache")
         if which(tool):
             item(f"{tool} cache", "run", cmd=cmd)
         else:
             item(f"{tool} cache", "skip", f"{tool} not on PATH")
     # d. .ai-work artifacts and ~/.net extraction folders
-    for entry in (plan_artifacts(ctx, checkouts), plan_dotnet_extractions(ctx)):
-        add(entry)
+    check_cache_deadline()
+    stage(".ai-work build artifacts")
+    add(plan_artifacts(ctx, checkouts))
+    check_cache_deadline()
+    stage("~/.net extraction folders")
+    add(plan_dotnet_extractions(ctx))
     if not ctx.ready():
         return {"items": items}
     # e. worktree prune
-    parents = sorted({c.parent or c.path for c in checkouts if c.exists and (c.parent or c.kind == "main")
+    stage("git worktree prune")
+    parents = sorted({c.parent or c.path for c in cache_items(checkouts) if c.exists and (c.parent or c.kind == "main")
                       and os.path.isdir(c.parent or c.path)})
     stale = []
     for pth in ctx.items(parents):
@@ -2413,7 +2506,7 @@ def artifact_roots(checkouts):
             if c.parent:
                 bases.add(c.parent)
     roots = []
-    for base in sorted(bases):
+    for base in cache_items(sorted(bases)):
         ai = os.path.join(base, ".ai-work")
         try:
             real = os.path.realpath(ai)
@@ -2436,9 +2529,9 @@ def plan_artifacts(ctx: Ctx, checkouts):
     package = ctx.now - ctx.args.package_artifact_age_days * 86400
     item["roots"] = artifact_roots(checkouts)
     for root in ctx.items(item["roots"]):
-        for dp, dns, fns in os.walk(root, followlinks=False):
+        for dp, dns, fns in cache_items(os.walk(root, followlinks=False)):
             dns[:] = sorted(d for d in dns if d != "keep")  # .ai-work/**/keep/ is preserved, never descended
-            for fn in sorted(fns):
+            for fn in cache_items(sorted(fns)):
                 low = fn.lower()
                 cutoff = short if low.endswith(ARTIFACT_SHORT_SUFFIXES) else \
                     package if low.endswith(ARTIFACT_PACKAGE_SUFFIXES) else None
@@ -2479,13 +2572,13 @@ def plan_dotnet_extractions(ctx: Ctx):
         try:
             if not statmod.S_ISDIR(os.lstat(app_dir).st_mode):
                 continue
-            versions = [(os.lstat(os.path.join(app_dir, n)).st_mtime_ns, n) for n in os.listdir(app_dir)
+            versions = [(os.lstat(os.path.join(app_dir, n)).st_mtime_ns, n) for n in cache_items(os.listdir(app_dir))
                         if statmod.S_ISDIR(os.lstat(os.path.join(app_dir, n)).st_mode)]
         except OSError:
             continue
         if len(versions) < 2:
             continue
-        for _, name in sorted(versions)[:-1]:
+        for _, name in cache_items(sorted(versions)[:-1]):
             path = os.path.join(app_dir, name)
             ident = reclaim_identity(path)
             if not ident or retained_reason(path) or ctx.snap.first_inside(path):
@@ -2527,7 +2620,7 @@ def reclaim_blocker(ctx, it, path):
 
 
 def apply_reclaim(ctx, it):
-    res = {"deleted": 0, "skipped": 0, "failed": 0, "freed": 0}
+    res = it["result"] = {"deleted": 0, "skipped": 0, "failed": 0, "freed": 0}
     for path in ctx.items(list(it["paths"])):
         blocker = reclaim_blocker(ctx, it, path)
         if blocker:
@@ -2537,16 +2630,16 @@ def apply_reclaim(ctx, it):
         try:
             if it["reclaim"] == "artifacts":
                 size = os.lstat(path).st_blocks * 512
+                check_cache_deadline()
                 os.unlink(path)
             else:
                 size = du_bytes(path, 5) or 0
-                shutil.rmtree(path)
+                cache_rmtree(path)
             res["deleted"] += 1
             res["freed"] += size
         except OSError as error:
             res["failed"] += 1
             res["first_error"] = res.get("first_error") or f"{path}: {str(error)[:100]}"
-    it["result"] = res
 
 
 def file_open_state(path: str):
@@ -2609,6 +2702,7 @@ def gzip_session(ctx: Ctx, f: dict):
                 os.fchmod(raw.fileno(), statmod.S_IMODE(st.st_mode))
                 with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6) as gz:
                     while True:
+                        check_cache_deadline()
                         b = src.read(1 << 20)
                         if not b:
                             break
@@ -2622,6 +2716,7 @@ def gzip_session(ctx: Ctx, f: dict):
         h2, n = hashlib.sha256(), 0
         with gzip.open(tmp, "rb") as chk:
             while True:
+                check_cache_deadline()
                 b = chk.read(1 << 20)
                 if not b:
                     break
@@ -2633,6 +2728,7 @@ def gzip_session(ctx: Ctx, f: dict):
         if _sig(os.lstat(p)) != sig:
             remove_unretained(tmp)
             return "skipped: changed after compressing"
+        check_cache_deadline()
         os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
         try:
             os.link(tmp, dest)  # never overwrites
@@ -2649,6 +2745,7 @@ def gzip_session(ctx: Ctx, f: dict):
         reason = retained_reason(p)
         if reason:
             return "skipped: " + reason
+        check_cache_deadline()
         if not remove_unretained(p):
             return "skipped: " + (retained_reason(p) or "retained during removal")
         return "gzipped"
@@ -2664,6 +2761,8 @@ def gzip_session(ctx: Ctx, f: dict):
                 remove_unretained(tmp)
             except OSError:
                 pass
+        if isinstance(e, CacheDeadlineExpired):
+            raise
         return "failed: " + str(e)[:150]
 
 
@@ -2671,7 +2770,7 @@ NUGET_PROCS = ["dotnet", "MSBuild", "VBCSCompiler"]
 
 
 def apply_nuget_paths(ctx, it):
-    res = {"deleted": 0, "failed": 0, "skipped": 0, "recovered": 0}
+    res = it["result"] = {"deleted": 0, "failed": 0, "skipped": 0, "recovered": 0}
     cutoff = ctx.now - nuget_unused_days(ctx.args) * 86400
     root_real = nuget_packages_dir()
     ids = set()
@@ -2682,9 +2781,12 @@ def apply_nuget_paths(ctx, it):
             if reason:
                 it.setdefault("retained", []).append({"path": tp, "reason": reason})
             continue
+        check_cache_deadline()
         try:
-            shutil.rmtree(tp)
+            cache_rmtree(tp)
             res["recovered"] += 1
+        except CacheDeadlineExpired:
+            raise
         except Exception as e:
             res["failed"] += 1
             res["first_error"] = res.get("first_error") or f"{tp}: {str(e)[:100]}"
@@ -2701,6 +2803,10 @@ def apply_nuget_paths(ctx, it):
             res["deleted"] += 1
         elif r == "skipped":
             res["skipped"] += 1
+        elif r == "quarantined":
+            res["quarantined"] = 1
+            it["incomplete"] = True
+            return
         else:
             res["failed"] += 1
             res["first_error"] = res.get("first_error") or r
@@ -2711,7 +2817,6 @@ def apply_nuget_paths(ctx, it):
                 os.rmdir(idp)  # only succeeds when empty
         except OSError:
             pass
-    it["result"] = res
 
 
 def scheduled_nuget_versions(ctx):
@@ -2721,7 +2826,7 @@ def scheduled_nuget_versions(ctx):
         ids = sorted(os.listdir(nuget_packages_dir()))
     except OSError:
         return versions
-    for pid in ids:
+    for pid in cache_items(ids):
         idp = os.path.join(nuget_packages_dir(), pid)
         try:
             if not statmod.S_ISDIR(os.lstat(idp).st_mode):
@@ -2735,45 +2840,51 @@ def scheduled_nuget_versions(ctx):
 
 
 def apply_scheduled_nuget(ctx, it):
-    recovery = {"paths": []}
-    apply_nuget_paths(ctx, recovery)
-    it["result"] = recovery["result"]
+    # The live trim item starts with no paths; recover old trash before scanning versions.
+    apply_nuget_paths(ctx, it)
     if not ctx.ready():
         return
     root_real = nuget_packages_dir()
     cutoff = ctx.now - nuget_unused_days(ctx.args) * 86400
     kept_local, local_bytes = 0, 0
-    for vd, protected in ctx.items(scheduled_nuget_versions(ctx)):
+    last_progress = time.monotonic()
+    for checked, (vd, protected) in enumerate(ctx.items(scheduled_nuget_versions(ctx)), 1):
         ok, local, size = nuget_check(vd, 0.0 if protected else cutoff, root_real)
         if local:
-            kept_local += 1
             local_bytes += tree_usage(vd)[1]
+            kept_local += 1
+            it["note"] = f"{kept_local} local/other-source versions never touched ({human(local_bytes)})"
         if ok and not protected:
             batch = {"paths": [vd], "recover_trash": False}
-            # Finish this version's re-check and deletion before advancing the cursor.
-            # The outer iterator is the deadline boundary for this single item.
-            deadline, ctx.deadline = ctx.deadline, None
-            try:
-                apply_nuget_paths(ctx, batch)
-            finally:
-                ctx.deadline = deadline
+            check_cache_deadline()
+            apply_nuget_paths(ctx, batch)
             it["paths"].append(vd)
             it["size"] += size
             for key, value in batch["result"].items():
                 if key == "first_error":
                     it["result"].setdefault(key, value)
                 else:
-                    it["result"][key] += value
+                    it["result"][key] = it["result"].get(key, 0) + value
             it.setdefault("retained", []).extend(batch.get("retained", []))
+            if batch.get("incomplete"):
+                it["incomplete"] = True
+                break
+        if not ctx.ready():
+            break
         rotation_advance("nuget", vd, ctx.deadline.notes)
-    it["note"] = f"{kept_local} local/other-source versions never touched ({human(local_bytes)})"
+        now = time.monotonic()
+        if now - last_progress >= 15:
+            progress(f"caches: nuget packages trim checked={checked} deleted={it['result']['deleted']}")
+            last_progress = now
 
 
 def apply_caches(ctx: Ctx, plan):
     protect_cache_items(plan["items"])
-    # Scheduled cleanup can supply a batch consisting of just one .NET endpoint.
-    if not (plan["items"] and all(it.get("dotnet_tmp") for it in plan["items"])):
-        ctx.snap = take_snapshot()  # refreshed open-file view, used below
+    # Refresh before applying a batch that uses snapshot checks. Tmp candidates use
+    # their own per-removal liveness checks; tool commands and git prune don't read it.
+    if any(it["action"] == "run" and ("reclaim" in it or it["name"] in ("nuget packages trim", "pi session gzip"))
+           for it in plan["items"]):
+        ctx.snap = take_snapshot()
     for it in ctx.items(plan["items"]):
         if "tmp_path" in it:
             if ctx.tmp_sweep is None:
@@ -2788,6 +2899,8 @@ def apply_caches(ctx: Ctx, plan):
         if it["action"] != "run":
             continue
         n = it["name"]
+        if ctx.deadline:
+            progress(f"caches: applying {n}")
         if n.startswith("nuget") and n != "nuget packages trim":
             busy = procs_running(NUGET_PROCS)
             if busy:
@@ -2817,7 +2930,7 @@ def apply_caches(ctx: Ctx, plan):
         elif "reclaim" in it:
             apply_reclaim(ctx, it)
         elif n == "pi session gzip":
-            res = {"gzipped": 0, "skipped": 0, "failed": 0, "saved": 0}
+            res = it["result"] = {"gzipped": 0, "skipped": 0, "failed": 0, "saved": 0}
             for f in ctx.items(it["files"]):
                 r = gzip_session(ctx, f)
                 if r == "gzipped":
@@ -2831,9 +2944,8 @@ def apply_caches(ctx: Ctx, plan):
                 else:
                     res["failed"] += 1
                     res["first_error"] = res.get("first_error") or f"{f['path']}: {r}"
-            it["result"] = res
         elif n == "git worktree prune":
-            res = {"pruned": 0, "failed": 0}
+            res = it["result"] = {"pruned": 0, "failed": 0}
             for r in ctx.items(it["repos"]):
                 reason = prune_retention(r["repo"])
                 if reason:
@@ -2845,7 +2957,28 @@ def apply_caches(ctx: Ctx, plan):
                 else:
                     res["failed"] += 1
                     res["first_error"] = res.get("first_error") or f"{r['repo']}: {err.strip()[:100]}"
-            it["result"] = res
+
+
+def apply_cache_step(ctx, checkouts, rep):
+    """Use one apply deadline for planning, probes and removal, preserving partial results."""
+    previous = ctx.deadline
+    deadline = ctx.deadline = StepDeadline("caches", ctx.args.caches_step_seconds, rep["notes"])
+    token = CACHE_DEADLINE.set(deadline)
+    plan = rep["steps"]["caches"] = {"items": []}
+    progress("caches: starting")
+    try:
+        plan_caches(ctx, checkouts, consume=lambda batch: apply_caches(ctx, batch), items=plan["items"])
+    except CacheDeadlineExpired:
+        pass
+    finally:
+        CACHE_DEADLINE.reset(token)
+        ctx.deadline = previous
+    if not deadline.ready():
+        rep["incomplete"].append("caches")
+        progress("caches: incomplete (step deadline)")
+    else:
+        progress("caches: done")
+    return plan
 
 
 def caches_failures(plan) -> int:
@@ -2870,6 +3003,9 @@ def render_caches(plan, apply, out):
                 rows.append([it["name"], "skip", it["reason"] or ""])
             continue
         r = it.get("result")
+        if it.get("incomplete") and r is None:
+            rows.append([it["name"], "incomplete", "step deadline"])
+            continue
         if "tmp_path" in it:
             rows.append([it["name"], (r or "remove") if apply else "would remove",
                          human(it["size"]) if it["size"] is not None else "not measured (budget)"])
@@ -2912,6 +3048,8 @@ def caches_summary_lines(plan, apply):
                 L.append(f"caches/{it['name']}: skipped ({it['reason']})")
         elif isinstance(r, dict):
             L.append(f"caches/{it['name']}: " + ", ".join(f"{k}={v}" for k, v in r.items() if k != "first_error"))
+        elif it.get("incomplete"):
+            L.append(f"caches/{it['name']}: incomplete (step deadline)")
         else:
             L.append(f"caches/{it['name']}: {r if apply else 'planned'}")
     return L
@@ -3090,7 +3228,11 @@ def render_docker(d, apply, out):
 def build_summary_lines(rep):
     L = []
     if rep.get("incomplete"):
-        L.append(f"INCOMPLETE: {', '.join(rep['incomplete'])} not fully measured; rerun with --budget 0")
+        names = ', '.join(rep['incomplete'])
+        if rep['apply']:
+            L.append(f"INCOMPLETE: {names} stopped at the step deadline")
+        else:
+            L.append(f"INCOMPLETE: {names} not fully measured; rerun with --budget 0")
     b, w, dk = rep["steps"].get("build"), rep["steps"].get("worktrees"), rep["steps"].get("docker")
     if b:
         s = b["summary"]
@@ -3640,8 +3782,9 @@ def parse_args(argv):
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--scheduled", action="store_true")
     for step, seconds in STEP_SECONDS.items():
+        modes = "dry-run/apply" if step == "caches" else "dry-run/scheduled"
         ap.add_argument(f"--{step}-step-seconds", type=budget_seconds, default=seconds,
-                        help=f"dry-run/scheduled {step} deadline (default {seconds} seconds)")
+                        help=f"{modes} {step} deadline (default {seconds} seconds)")
     a = ap.parse_args(argv)
     a.tmp_apply_seconds = TMP_APPLY_SECONDS if a.budget is None else a.budget
     a.budget = 180 if a.budget is None else a.budget
@@ -3703,6 +3846,9 @@ def scheduled_steps(ctx, checkouts, notes, rep):
     for name in ("worktrees", "build", "docker", "caches", "handoffs", "bins"):
         if name not in ctx.args.steps:
             continue
+        if name == "caches":
+            caches_plan = apply_cache_step(ctx, checkouts, rep)
+            continue
         ctx.deadline = StepDeadline(name, getattr(ctx.args, name + "_step_seconds"), notes)
         progress(f"{name}: starting scheduled step")
         if name == "worktrees":
@@ -3727,9 +3873,6 @@ def scheduled_steps(ctx, checkouts, notes, rep):
             if ctx.ready():
                 docker_plan = plan_docker(ctx)
                 apply_docker(ctx, docker_plan)
-        elif name == "caches":
-            if ctx.ready():
-                caches_plan = plan_caches(ctx, checkouts, consume=lambda batch: apply_caches(ctx, batch))
         elif name == "handoffs":
             rep["steps"]["handoffs"] = plan = plan_handoffs(ctx, checkouts)
             apply_handoffs(ctx, plan)
@@ -3855,6 +3998,7 @@ def main(argv=None):
         if "caches" in args.steps:
             extend_path()
         if "docker" in args.steps or need_fs:
+            progress("checking docker state")
             ctx.docker_up = docker_running(notes)
             ctx.docker_unresponsive = any(note.startswith("docker unresponsive") for note in notes)
         if not ctx.docker_up and not any(note.startswith("docker unresponsive") for note in notes):
@@ -3872,9 +4016,11 @@ def main(argv=None):
                                  "linked": sum(c.kind == "linked" for c in checkouts)}
             progress(f"{len(checkouts)} checkouts")
             if ctx.docker_up:
+                progress("checking docker mounts")
                 ctx.mounts = PathSet(docker_mounts_all())
 
         if "handoffs" in args.steps and not need_fs:
+            progress("discovering checkouts")
             checkouts = discover(roots, notes)
         if "bins" in args.steps and not args.scheduled:
             if not need_fs and not checkouts:
@@ -3905,24 +4051,28 @@ def main(argv=None):
             wt_rows, build_rows, docker_plan, caches_plan = scheduled_steps(ctx, checkouts, notes, rep)
             failures += sum(r["action"] == "failed" for r in rep["steps"].get("bins", {}).get("rows", []))
         else:
-            handoffs_plan = plan_handoffs(ctx, checkouts) if "handoffs" in args.steps else None
+            if "handoffs" in args.steps:
+                progress("handoffs: planning")
+                handoffs_plan = plan_handoffs(ctx, checkouts)
+                progress("handoffs: planned")
             wt_rows = []
             queued = set()
             if "worktrees" in args.steps:
+                progress("worktrees: planning")
                 wt_rows = plan_worktrees(ctx, checkouts, notes)
                 queued = {r["path"] for r in wt_rows if r["action"] == "remove"}
                 progress(f"worktrees planned: {len(queued)} removable of {len(wt_rows)}")
             build_rows = []
             if "build" in args.steps:
+                progress("build: planning")
                 build_rows = plan_build(ctx, checkouts, queued)
                 progress("build planned")
-            docker_plan = plan_docker(ctx) if "docker" in args.steps else None
-            if docker_plan is not None:
+            docker_plan = None
+            if "docker" in args.steps:
+                progress("docker: planning")
+                docker_plan = plan_docker(ctx)
                 progress("docker planned")
             caches_plan = None
-            if "caches" in args.steps:
-                caches_plan = plan_caches(ctx, checkouts)
-                progress("caches planned")
             if wt_rows:
                 progress("worktree sizes: measuring")
                 measure_sizes(wt_rows)
@@ -3930,7 +4080,7 @@ def main(argv=None):
 
         # df before, for every filesystem that any planned action touches
         touched = {os.path.expanduser("~")} if docker_plan and not docker_plan.get("skip") else set()
-        if caches_plan is not None:
+        if "caches" in args.steps:
             touched.add(os.path.expanduser("~"))
         touched |= {r["path"] for r in build_rows if any(d["action"] == "delete" for d in r["dirs"])}
         touched |= {r["path"] for r in wt_rows if r["action"] == "remove"}
@@ -3947,20 +4097,23 @@ def main(argv=None):
             if "build" in args.steps:
                 progress("applying build purge")
                 apply_build(ctx, build_rows, by_path)
+                progress("build: done")
             if "worktrees" in args.steps:
                 progress("applying worktree removal")
                 failed = apply_worktrees(ctx, wt_rows, by_path)
                 if failed:
                     errors.append(f"worktree removal failed, worktree processing stopped: {failed['path']}: {failed['result']}")
+                progress("worktrees: done")
             if docker_plan is not None:
                 progress("applying docker cleanup")
                 apply_docker(ctx, docker_plan)
-            if caches_plan is not None:
-                progress("applying caches cleanup")
-                apply_caches(ctx, caches_plan)
+                progress("docker: done")
+            if "caches" in args.steps:
+                caches_plan = apply_cache_step(ctx, checkouts, rep)
             if handoffs_plan is not None:
                 progress("applying handoffs cleanup")
                 apply_handoffs(ctx, handoffs_plan)
+                progress("handoffs: done")
         for f in fs.values():
             info = df_free(f["probe"])
             f["after"] = info["free"] if info else None

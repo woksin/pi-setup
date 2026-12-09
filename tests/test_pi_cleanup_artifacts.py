@@ -568,6 +568,31 @@ class NugetUnusedTests(unittest.TestCase):
         self.assertEqual((stale.exists(), held.exists(), fresh.exists()), (False, True, True))
         self.assertEqual(item['result']['deleted'], 1)
 
+    def test_nuget_deadline_leaves_no_half_deleted_live_version(self):
+        stale = self.version('pkg', '1.0.0', 10)
+        next_version = self.version('pkg', '2.0.0', 10)
+        ctx = self.ctx('--apply')
+        ctx.deadline = cleanup.StepDeadline('caches', 1, [])
+        item = {'paths': [str(stale), str(next_version)]}
+
+        def interrupt_removal(path):
+            (Path(path) / 'lib.dll').unlink()
+            raise cleanup.CacheDeadlineExpired()
+
+        with patch.object(cleanup, 'cache_rmtree', side_effect=interrupt_removal):
+            cleanup.apply_nuget_paths(ctx, item)
+
+        self.assertFalse(stale.exists())
+        self.assertTrue((next_version / 'lib.dll').is_file())
+        self.assertEqual(item['result']['quarantined'], 1)
+        self.assertTrue(item['incomplete'])
+        # Simulate the next process reaping the old process's interrupted trash.
+        with patch.object(cleanup, 'pid_alive', return_value=False):
+            recovery = {'paths': []}
+            cleanup.apply_nuget_paths(self.ctx('--apply'), recovery)
+        self.assertEqual(recovery['result']['recovered'], 1)
+        self.assertEqual(list(stale.parent.iterdir()), [next_version])
+
     def test_resolution_env_dotnet_config_and_fail_closed(self):
         self.assertEqual(cleanup.nuget_packages_dir(), os.path.realpath(self.packages))
         for bad in ('/', os.path.expanduser('~'), str(self.tmp), str(self.tmp / 'missing' / 'packages')):
