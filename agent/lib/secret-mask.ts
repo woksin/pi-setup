@@ -153,19 +153,13 @@ function baselineRule(command: string): Rule | undefined {
 }
 
 const PRINTENV_NAMES = new Set([
-	"HOME", "PATH", "SHELL", "USER", "LOGNAME", "LANG", "TERM", "PWD", "OLDPWD", "TMPDIR", "HOSTNAME", "EDITOR", "CI",
+	"HOME", "PATH", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "PWD", "OLDPWD", "TMPDIR", "HOSTNAME", "EDITOR", "CI",
 	"GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_SHA", "RUNNER_OS", "NODE_ENV", "DOTNET_ROOT", "DOTNET_CLI_TELEMETRY_OPTOUT",
 	"PI_MODEL", "PI_PROVIDER", "PI_SESSION_ID", "PI_ORCH_ID", "PI_CODING_AGENT_DIR",
 ]);
-const SENSITIVE_NAME = /TOKEN|KEY|SECRET|PASS|AUTH|CRED|PAT\b|(?:^|_)PAT_|DSN|JWT|COOKIE|SESSION_TOKEN|WEBHOOK|CONNECTION/i;
-function allowedEnvName(name: string): boolean {
-	if (PRINTENV_NAMES.has(name) || /^LC_[A-Z0-9_]+$/.test(name)) return true;
-	return /^(?:PI|CRATIS)_[A-Za-z0-9_]+$/.test(name) && !SENSITIVE_NAME.test(name) && !isSecretKey(name);
-}
-
 function namedPrintenv(words: string[], output: string | undefined): boolean {
 	const [name, ...names] = words;
-	return name === "printenv" && names.length > 0 && (!output || output === "/dev/null") && names.every(allowedEnvName);
+	return name === "printenv" && names.length > 0 && (!output || output === "/dev/null") && names.every(word => PRINTENV_NAMES.has(word));
 }
 
 function countPipe(input: string): boolean {
