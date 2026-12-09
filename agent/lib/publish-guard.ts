@@ -84,7 +84,9 @@ function ghCommand(words: Words): { args: Words; unknown?: boolean } {
 	}
 	return { args: words.slice(index) };
 }
-const textFlag = (word: Word) => /^--(?:title|body|body-file|comment|subject)(?:=|$)/.test(word) || /^-[^-]*[tbFc]/.test(word);
+const textFlag = (word: Word) => /^--(?:title|body|body-file|comment|subject)(?:=|$)/.test(word);
+const textShortFlag = (word: Word) => /^-[^-]*[tbFc]/.test(word);
+const TEXT_SHORT_VERBS = new Set(["edit", "review", "close", "reopen", "merge"]);
 const notesFlag = (word: Word) => /^--(?:notes(?:-.*)?|generate-notes)(?:=|$)/.test(word);
 const graphqlEndpoint = /^(?:\/?graphql|https:\/\/[^/]+\/graphql)$/;
 interface ApiRequest { endpoint: string; method?: string; fields: string[]; input: boolean; unknown: boolean }
@@ -157,7 +159,7 @@ function ghWrite(words: Words, isLiteral: () => boolean): boolean {
 	if (!["issue", "pr"].includes(family)) return false;
 	if (["view", "list", "status", "checks", "diff"].includes(verb)) return false;
 	if (["create", "new", "comment"].includes(verb)) return true;
-	return args.slice(2).some(textFlag);
+	return args.slice(2).some(arg => textFlag(arg) || (TEXT_SHORT_VERBS.has(verb) && textShortFlag(arg)));
 }
 function githubUrl(value: Word): boolean {
 	try { return ["api.github.com", "uploads.github.com"].includes(new URL(value).hostname); }

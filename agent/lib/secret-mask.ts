@@ -29,7 +29,7 @@ import { isIP } from "node:net";
 import { shellGuard } from "./shell-invocations.ts";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { heredocExpansions, shellAssignment, shellCommands, shellProgram, shellSource } from "../extensions/cratis-cli-guard.ts";
+import { heredocExpansions, shellCommands, shellProgram, shellSource } from "../extensions/cratis-cli-guard.ts";
 import type { Redirect, ShellCommand } from "../extensions/cratis-cli-guard.ts";
 import { isGuardOff } from "./guards.ts";
 import { MAX_FINDINGS, resultNotice } from "./secret-mask-diagnostics.ts";
@@ -92,7 +92,6 @@ const DUMPERS: [RegExp, Rule][] = [
 	[/^security find-(?:generic|internet)-password\b.* -w\b/, rule("keychain-password", "Omit `-w` and request only non-secret keychain metadata.")],
 ];
 const CAPTURABLE = /^(?:op read|gh auth token|az keyvault secret (?:show|list)|vault (?:read|kv get|token lookup)|aws (?:secretsmanager get-secret-value|ssm get-parameters?)|gcloud secrets versions access|security find-(?:generic|internet)-password)\b/;
-const STDOUT_PROGRAMS = new Set(["echo", "printf", "print", "cat", "tee", "logger", "eval", "bash", "sh", "zsh", "dash"]);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_FILE = /\/proc\/(?:self|\d+|\*)\/environ\b/;
 const READERS = new Set(["cat", "less", "head", "tail", "bat", "more"]);
@@ -126,28 +125,22 @@ function kubectlRule(args: string[]): Rule | undefined {
 function grepCount(args: string[]): boolean {
 	return args.length === 2 && ["-c", "--count"].includes(args[0]) && !args[1].startsWith("-");
 }
-function envProjection(commands: ShellCommand[], index: number, envArgs: string[]): boolean {
+function envCount(commands: ShellCommand[], index: number): boolean {
 	const source = commands[index], filter = source.pipe ? commands[index + 1] : undefined;
 	if (!filter || source.redirects.length || filter.redirects.length || filter.dynamic.size) return false;
 	const [name, ...args] = filter.words;
-	if ((name === "grep" && grepCount(args)) || (name === "wc" && args.length === 1 && args[0] === "-l")) return true;
-	// NUL-delimited output must not go through line-based name filters.
-	if (envArgs.some(arg => /^-(?:[^-]*0)|^--null$/.test(arg))) return false;
-	const nameFilter = (words: string[]) => words.length === 3 && words[0] === "cut" && words[1] === "-d=" && words[2] === "-f1";
-	if (nameFilter(filter.words)) return true;
-	const cut = filter.pipe ? commands[index + 2] : undefined;
-	return name === "grep" && /^(?:-i |--ignore-case )?\^(?:PI|CRATIS|DOTNET)_$/.test(args.join(" "))
-		&& !!cut && !cut.redirects.length && !cut.dynamic.size && nameFilter(cut.words);
+	// Line-based name filters can print continuation lines from multiline values.
+	return (name === "grep" && grepCount(args)) || (name === "wc" && args.length === 1 && args[0] === "-l");
 }
 
-function environmentRule(name: string, args: string[], call: ShellCommand, projection: boolean, captured: boolean): Rule | undefined {
+function environmentRule(name: string, args: string[], call: ShellCommand, projection: boolean): Rule | undefined {
 	if (name === "env" || name === "printenv") {
 		if (args.some(a => a === "--help" || a === "--version")) return;
 		if (projection) return;
 		const names = args.filter(a => !["--", "-0", "--null"].includes(a));
 		if (name === "printenv" && names.length && names.every(a => ENV_NAME.test(a))) {
 			const discarded = call.redirects.length === 1 && /^(?:1)?>>?$/.test(call.redirects[0].operator) && call.redirects[0].target === "/dev/null";
-			if (discarded || captured || names.every(a => !isSecretKey(a))) return;
+			if (discarded || names.every(a => !isSecretKey(a))) return;
 		}
 		return ENVIRONMENT;
 	}
@@ -173,19 +166,15 @@ function credentialFileRule(name: string, args: string[], redirects: Redirect[])
 	}
 }
 
-function remoteEnvironmentDump(args: string[]): boolean {
-	const exec = args.indexOf("exec");
-	if (exec < 0) return false;
-	const at = args.indexOf("--", exec + 1);
-	const remote = at >= 0 ? args.slice(at + 1) : args.slice(exec + 1).filter(a => !a.startsWith("-")).slice(1);
-	const program = basename(remote[0] ?? "");
-	return program === "env" || (program === "printenv" && (!remote[1] || isSecretKey(remote[1])));
+function dockerFieldOnly(format: string): boolean {
+	const field = /^\{\{-?\s*((?:\.[A-Za-z]\w*)+)\s*-?\}\}$/.exec(format)?.[1];
+	return !!field && !/\.(?:Env(?:\.|$)|(?:Container)?Config$)/.test(field);
 }
 
 function dockerRule(args: string[]): Rule | undefined {
 	if (args[0] === "inspect") {
 		const formats = optionValues(args.slice(1), "--format", "-f");
-		if (!formats.length || formats.some(f => !f || /\.Config\.Env\b|\.Config\s+"Env"|\{\{-?\s*(?:json\s+)?\.(?:Config)?\s*-?\}\}/.test(f))) {
+		if (!formats.length || formats.some(f => !dockerFieldOnly(f))) {
 			return rule("docker-inspect", "Use `docker inspect --format '{{.Config.Image}}'` for a non-secret field.");
 		}
 	}
@@ -200,55 +189,95 @@ function countOnlyQuery(name: string, args: string[]): boolean {
 	return query.length === 1 && query[0] === "length(@)";
 }
 
-function dumperRule(name: string, args: string[], captured: boolean): Rule | undefined {
+function dumperRule(name: string, args: string[]): Rule | undefined {
 	const part = [name, ...args].join(" ");
-	if ((captured && CAPTURABLE.test(part)) || countOnlyQuery(name, args)) return;
+	if (countOnlyQuery(name, args)) return;
 	return DUMPERS.find(([pattern]) => pattern.test(part))?.[1];
 }
 
-function directRule(name: string, args: string[], call: ShellCommand, projected: boolean, captured: boolean): Rule | undefined {
-	if (["kubectl", "docker"].includes(name) && remoteEnvironmentDump(args)) return ENVIRONMENT;
-	return environmentRule(name, args, call, projected, captured)
+function directRule(name: string, args: string[], call: ShellCommand, projected: boolean): Rule | undefined {
+	return environmentRule(name, args, call, projected)
 		?? (name === "kubectl" ? kubectlRule(args) : undefined)
 		?? (name === "docker" ? dockerRule(args) : undefined)
 		?? credentialFileRule(name, args, call.redirects)
-		?? dumperRule(name, args, captured);
+		?? dumperRule(name, args);
 }
 
-function shellCommandRule(commands: ShellCommand[], captured: boolean, depth: number): Rule | undefined {
-	if (depth > 8) return;
-	const files = new Map<string, string>();
-	for (const [index, call] of commands.entries()) {
-		const program = shellProgram(call.words), [prog, ...args] = call.words.slice(program);
-		const name = basename(prog ?? "");
-		const safeCapture = captured && !call.pipe && call.redirects.every(r => !r.operator.includes(">"));
-		const projected = (name === "env" || name === "printenv") && envProjection(commands, index, args);
-		const matched = directRule(name, args, call, projected, safeCapture)
-			?? sourcedRule(shellSource(commands, index, files), safeCapture, depth)
-			?? expandedRule(call, program, name, depth);
+type Captures = Map<string, Rule>;
+interface ShellScope { depth: number; variables: Captures; capture?: (matched: Rule) => void }
+
+const CURL_SWITCH = /^(?:-[fsSL]+|--(?:silent|show-error|fail|fail-with-body|location|compressed|globoff|head))$/;
+const HTTP_OPTION = /^(?:-[XmdoAub]|--(?:request|data(?:-raw|-binary|-urlencode)?|json|output|user-agent|user|cookie|connect-timeout|max-time|url))$/;
+const WGET_SWITCH = /^(?:-q|--quiet)$/;
+
+/** Allow only actual header operands, never when tracing or an unknown option is present. */
+function headers(words: string[], program: number): Set<number> {
+	const name = basename(words[program] ?? ""), result = new Set<number>();
+	if (name !== "curl" && name !== "wget") return result;
+	for (let i = program + 1; i < words.length; i++) {
+		const arg = words[i];
+		if (arg === "--") break;
+		if (arg === "--header" || (name === "curl" && arg === "-H")) result.add(++i);
+		else if (arg.startsWith("--header=") || (name === "curl" && /^-H./.test(arg))) result.add(i);
+		else if (name === "curl" && HTTP_OPTION.test(arg)) i++;
+		else if (arg.startsWith("-") && !(name === "curl" ? CURL_SWITCH : WGET_SWITCH).test(arg)) return new Set();
+	}
+	return result;
+}
+
+function captureVariable(call: ShellCommand, word: number, program: number): string | undefined {
+	// In a standalone assignment the value is not passed into another program's environment.
+	if (program !== call.words.length || !call.assignments.has(word) || call.substitutions.filter(sub => sub.word === word).length !== 1) return;
+	return /^([A-Za-z_]\w*)=(?:\$\(\)|``)$/.exec(call.words[word] ?? "")?.[1];
+}
+
+function capturable(name: string, args: string[]): boolean {
+	if (name === "printenv") return args.some(arg => ENV_NAME.test(arg) && isSecretKey(arg));
+	return CAPTURABLE.test([name, ...args].join(" "));
+}
+
+function expandedRule(call: ShellCommand, program: number, scope: ShellScope, headerWords: Set<number>): Rule | undefined {
+	for (const { word, name } of call.parameters) {
+		if (headerWords.has(word)) continue;
+		const matched = name === "*" ? scope.variables.values().next().value : scope.variables.get(name);
 		if (matched) return matched;
 	}
-}
-
-function sourcedRule(source: string | undefined, captured: boolean, depth: number): Rule | undefined {
-	if (source) return shellCommandRule(shellCommands(source), captured, depth + 1);
-}
-
-function expandedRule(call: ShellCommand, program: number, name: string, depth: number): Rule | undefined {
 	for (const doc of call.documents) {
-		const matched = shellCommandRule(heredocExpansions(doc), false, depth + 1);
+		const matched = shellCommandRule(heredocExpansions(doc), scope);
 		if (matched) return matched;
 	}
 	for (const sub of call.substitutions) {
-		const assignment = sub.word >= 0 && sub.word < program && shellAssignment(call.words[sub.word]);
-		const argument = sub.word > program && !STDOUT_PROGRAMS.has(name);
-		const matched = shellCommandRule(sub.commands, assignment || argument, depth + 1);
+		const variable = captureVariable(call, sub.word, program);
+		const capture = variable ? (matched: Rule) => scope.variables.set(variable, matched) : headerWords.has(sub.word) ? () => {} : undefined;
+		const matched = shellCommandRule(sub.commands, { ...scope, capture });
 		if (matched) return matched;
+	}
+}
+
+function shellCommandRule(commands: ShellCommand[], outer: ShellScope): Rule | undefined {
+	if (outer.depth > 8) return;
+	const files = new Map<string, string>();
+	const scope = { depth: outer.depth + 1, variables: new Map(outer.variables) };
+	for (const [index, call] of commands.entries()) {
+		const program = shellProgram(call.words), [prog, ...args] = call.words.slice(program);
+		const name = basename(prog ?? "");
+		const capture = !call.pipe && call.redirects.every(r => !r.operator.includes(">")) ? outer.capture : undefined;
+		const projected = (name === "env" || name === "printenv") && envCount(commands, index);
+		const matched = directRule(name, args, call, projected);
+		if (matched && !(capture && capturable(name, args))) return matched;
+		if (matched) capture?.(matched);
+		const expanded = expandedRule(call, program, scope, headers(call.words, program));
+		if (expanded) return expanded;
+		const source = shellSource(commands, index, files);
+		if (source) {
+			const sourced = shellCommandRule(shellCommands(source), { ...scope, capture });
+			if (sourced) return sourced;
+		}
 	}
 }
 
 export function commandRule(command: string): Rule | undefined {
-	return shellCommandRule(shellCommands(command), false, 0);
+	return shellCommandRule(shellCommands(command), { depth: 0, variables: new Map() });
 }
 
 export function blockReason(matched: Rule): string {

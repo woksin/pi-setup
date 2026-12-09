@@ -83,7 +83,7 @@ export function readOnlyList(extraReadOnly: readonly string[] = []): string[] {
 }
 
 const HELP_FLAGS = new Set(["--help", "-h", "--version", "-v"]);
-const SHELLS = new Set(["bash", "sh", "zsh", "dash"]);
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish"]);
 // Wrappers that run the next word as the command (their own options are skipped).
 const WRAPPERS = new Set(["sudo", "env", "time", "nohup", "command", "exec", "nice", "xargs", "timeout", "stdbuf"]);
 
@@ -100,11 +100,16 @@ export interface ShellCommand {
 	redirects: Redirect[];
 	substitutions: { word: number; commands: ShellCommand[] }[];
 	dynamic: Set<number>;
+	assignments: Set<number>;
+	parameters: { word: number; name: string }[];
 	documents: HereDocument[];
 	pipe: boolean;
 }
 
-const newCommand = (): ShellCommand => ({ words: [], redirects: [], substitutions: [], dynamic: new Set(), documents: [], pipe: false });
+const newCommand = (): ShellCommand => ({
+	words: [], redirects: [], substitutions: [], dynamic: new Set(), assignments: new Set(), parameters: [], documents: [], pipe: false,
+});
+const PARAMETER = /\$(?:\{[!#]?([A-Za-z_]\w*)|([A-Za-z_]\w*))/y;
 const REDIRECT = /(?:[0-9]+|&)?(?:<<<|<<-?|<>|<&|>>|>\||>&|>|<)/y;
 
 /** The words, literal redirects and substitutions of simple shell commands; heredoc text is not tokenized as code. */
@@ -175,8 +180,14 @@ function shellList(input: string, start: number, depth: number, stop?: string): 
 			word += c === "`" ? "``" : "$()";
 			inWord = dynamic = true;
 			i = sub.end + 1;
+		} else if (c === "$" && quote !== "'" && !/^(?:[0-9]+)?<<-?$/.test(redirect)) {
+			PARAMETER.lastIndex = i;
+			const parameter = PARAMETER.exec(input);
+			if (parameter) command.parameters.push({ word: redirect ? -1 : command.words.length, name: parameter[0].startsWith("${!") ? "*" : parameter[1] ?? parameter[2] });
+			dynamic = inWord = true;
+			word += c;
+			i++;
 		} else if (quote) {
-			if (quote === '"' && (c === "$" || c === "`")) dynamic = true;
 			word += c;
 			i++;
 		} else if (c === "'" || c === '"') {
@@ -202,6 +213,7 @@ function shellList(input: string, start: number, depth: number, stop?: string): 
 			endWord();
 			i++;
 		} else {
+			if (c === "=" && !redirect && !quoted && /^[A-Za-z_]\w*$/.test(word)) command.assignments.add(command.words.length);
 			if (c === "$" || c === "`" || /[*?\[]/.test(c)) dynamic = true;
 			word += c;
 			inWord = true;
@@ -222,6 +234,36 @@ const WRAPPER_VALUES: Record<string, RegExp> = {
 	timeout: /^(?:-[ks]|--(?:kill-after|signal))$/,
 };
 
+const DOCKER_GLOBAL = /^(?:-[Hl]|--(?:host|context|config|log-level|tlscacert|tlscert|tlskey))$/;
+const DOCKER_EXEC = /^(?:-[euw]|--(?:detach-keys|env|env-file|user|workdir))$/;
+const DOCKER_RUN = /^(?:-[acehmpluvw]|--(?:add-host|attach|cap-add|cap-drop|cgroup-parent|cidfile|cpus|device|dns|entrypoint|env|env-file|expose|group-add|hostname|label|label-file|log-driver|log-opt|memory|mount|name|network|platform|publish|pull|restart|runtime|security-opt|shm-size|tmpfs|ulimit|user|volume|volumes-from|workdir))$/;
+const KUBECTL_OPTIONS = /^(?:-[cnsv]|--(?:as|as-group|as-uid|cache-dir|certificate-authority|client-certificate|client-key|cluster|container|context|kubeconfig|namespace|password|pod-running-timeout|profile|profile-output|request-timeout|server|tls-server-name|token|user|username|v|vmodule))$/;
+const SSH_OPTIONS = /^(?:-[BbCcDEeFIiJLlmOopQRSWw])$/;
+
+function afterOptions(words: string[], start: number, values: RegExp): number {
+	let i = start;
+	while (words[i]?.startsWith("-") && words[i] !== "-") {
+		const flag = words[i++];
+		if (flag === "--") break;
+		if (values.test(flag) || (/^-[it]+[a-z]$/.test(flag) && values.test(`-${flag.at(-1)}`))) i++;
+	}
+	return i;
+}
+
+function containerProgram(words: string[], start: number, tool: string): number | undefined {
+	const kubectl = tool === "kubectl", options = kubectl ? KUBECTL_OPTIONS : DOCKER_GLOBAL;
+	let verb = afterOptions(words, start + 1, options);
+	if (!kubectl && words[verb] === "container") verb++;
+	const operation = words[verb];
+	if (operation !== "exec" && (kubectl || operation !== "run")) return;
+	const flags = kubectl ? KUBECTL_OPTIONS : operation === "run" ? DOCKER_RUN : DOCKER_EXEC;
+	const target = afterOptions(words, verb + 1, flags);
+	if (!words[target]) return;
+	// kubectl accepts flags after the pod name, with -- marking the remote command.
+	const next = kubectl ? afterOptions(words, target + 1, flags) : target + (words[target + 1] === "--" ? 2 : 1);
+	if (words[next]) return next;
+}
+
 /** The command actually invoked after literal assignments and supported wrappers. */
 export function shellProgram(words: string[]): number {
 	let k = 0;
@@ -229,6 +271,10 @@ export function shellProgram(words: string[]): number {
 		const word = words[k], head = basename(word);
 		if (shellAssignment(word) || CONTROL_WORDS.has(word)) { k++; continue; }
 		if (head === "rtk" && words[k + 1] === "proxy") { k += 2; continue; }
+		if (head === "docker" || head === "kubectl") {
+			const remote = containerProgram(words, k, head);
+			if (remote !== undefined) { k = remote; continue; }
+		}
 		if (!WRAPPERS.has(head)) break;
 		let next = k + 1;
 		while (words[next]?.startsWith("-")) {
@@ -275,8 +321,8 @@ function classify(args: string[], extraReadOnly: ReadonlySet<string>): { path: s
 }
 
 export function heredocExpansions(doc: HereDocument): ShellCommand[] {
-	const commands: ShellCommand[] = [];
-	if (doc.quoted) return commands;
+	if (doc.quoted) return [];
+	const expansion = newCommand(), commands = [expansion];
 	for (let i = 0; i < doc.body.length; i++) {
 		const c = doc.body[i];
 		if (c === "\\") i++;
@@ -284,6 +330,10 @@ export function heredocExpansions(doc: HereDocument): ShellCommand[] {
 			const sub = shellList(doc.body, i + (c === "`" ? 1 : 2), 1, c === "`" ? "`" : ")");
 			commands.push(...sub.commands);
 			i = sub.end;
+		} else if (c === "$") {
+			PARAMETER.lastIndex = i;
+			const parameter = PARAMETER.exec(doc.body);
+			if (parameter) expansion.parameters.push({ word: -1, name: parameter[0].startsWith("${!") ? "*" : parameter[1] ?? parameter[2] });
 		}
 	}
 	return commands;
@@ -297,6 +347,13 @@ function pipedDocuments(command: ShellCommand | undefined): HereDocument[] {
 }
 
 const documentPath = (path: string) => path.replace(/^\.\//, "");
+function stdinSource(commands: ShellCommand[], index: number, files: Map<string, string>): string | undefined {
+	const command = commands[index], previous = commands[index - 1];
+	const input = command.redirects.findLast(r => /^(?:0)?<(?:<<)?$/.test(r.operator));
+	if (input) return input.operator.endsWith("<<<") ? input.target : files.get(documentPath(input.target));
+	return command.documents.at(-1)?.body ?? (previous?.pipe ? pipedDocuments(previous).at(-1)?.body : undefined);
+}
+
 function shellFile(args: string[]): string | undefined {
 	let i = 1;
 	for (; /^[+-]./.test(args[i] ?? ""); i++) {
@@ -307,29 +364,73 @@ function shellFile(args: string[]): string | undefined {
 	return args[i] === "-" ? undefined : args[i];
 }
 
+function gitRunsShell(cmd: string[]): boolean {
+	const [, ...args] = cmd;
+	const isShell = (word: string) => SHELLS.has(basename(word));
+	if (args[0] === "bisect" && args[1] === "run" || args[0] === "submodule" && args[1] === "foreach") return isShell(args[2] ?? "");
+	if (args[0] === "rebase") return args.some((word, i) => {
+		const code = word === "-x" || word === "--exec" ? args[i + 1] : word.startsWith("--exec=") ? word.slice(7) : "";
+		return isShell(code?.split(/\s/, 1)[0] ?? "");
+	});
+	return args.some((word, i) => word === "-c" && /^(?:alias\.[\w-]+|core\.pager)=!?[^\s]+$/.test(args[i + 1] ?? "")
+		&& isShell(args[i + 1].slice(args[i + 1].indexOf("=") + 1).replace(/^!/, "")));
+}
+
+// Recognize literal commands handed to a shell by Python, not arbitrary interpreter prose.
+function pythonShellSource(script: string | undefined): string | undefined {
+	const calls = [...(script ?? "").matchAll(/^[\t ]*os\.system\(\s*(["'])([^\n]*?)\1\s*\)/gm)];
+	return calls.length ? calls.map(call => call[2]).join("\n") : undefined;
+}
+
+function sshSource(cmd: string[], stdin: () => string | undefined): string | undefined {
+	const remote = cmd.slice(afterOptions(cmd, 1, SSH_OPTIONS) + 1);
+	if (!remote.length) return stdin();
+	const text = remote.join(" "), list = shellCommands(text);
+	const argv = list.length === 1 ? programWords(list[0]) : [];
+	const shellOnStdin = SHELLS.has(basename(argv[0] ?? "")) && shellScriptIndex(argv) < 0 && !shellFile(argv);
+	return shellOnStdin ? stdin() : text;
+}
+
+function xargsReplacement(wrappers: string[], operand: string): boolean {
+	if (basename(wrappers[0] ?? "") !== "xargs") return false;
+	return wrappers.some((word, i) => word === `-I${operand}` || word === `--replace=${operand}`
+		|| (["-I", "--replace"].includes(word) && wrappers[i + 1] === operand));
+}
+
+function commandString(command: ShellCommand, start: number, script: string | undefined, operand: number, stdin: () => string | undefined): string | undefined {
+	if (script && xargsReplacement(command.words.slice(0, start), script)) return stdin();
+	if (script !== "$()" && script !== "``") return script;
+	const sub = command.substitutions.find(s => s.word === start + operand);
+	return sub?.commands.length === 1 ? pipedDocuments(sub.commands[0]).at(-1)?.body : undefined;
+}
+
+function rememberDocument(command: ShellCommand, args: string[], files: Map<string, string>): void {
+	const body = command.documents.at(-1)?.body;
+	if (body === undefined) return;
+	const paths = command.redirects.filter(outputRedirect).map(r => r.target);
+	if (basename(args[0] ?? "") === "tee") paths.push(...args.slice(1).filter(arg => !arg.startsWith("-")));
+	for (const path of paths.filter(Boolean)) files.set(documentPath(path), body);
+}
+
 /** Text passed as shell source, or written literally and subsequently invoked as a script. */
 export function shellSource(commands: ShellCommand[], index: number, files: Map<string, string>): string | undefined {
-	const command = commands[index], cmd = programWords(command), head = basename(cmd[0] ?? "");
-	const c = shellScriptIndex(cmd);
-	if (c >= 0 || head === "eval") {
-		const operand = c >= 0 ? c : 1;
-		const script = c >= 0 ? cmd[operand] : cmd.slice(operand).join(" ");
-		if (!["$()", "``"].includes(script)) return script;
-		const sub = command.substitutions.find(s => s.word === shellProgram(command.words) + operand);
-		return sub?.commands.length === 1 ? pipedDocuments(sub.commands[0]).at(-1)?.body : undefined;
+	const command = commands[index], start = shellProgram(command.words), cmd = command.words.slice(start), head = basename(cmd[0] ?? "");
+	const stdin = () => stdinSource(commands, index, files);
+	if (head === "ssh") return sshSource(cmd, stdin);
+	if (head === "git" && gitRunsShell(cmd)) return stdin();
+	if (/^python(?:\d+(?:\.\d+)?)?$/.test(head)) {
+		const mode = cmd.findIndex((arg, i) => i > 0 && ["-", "-c"].includes(arg));
+		return pythonShellSource(cmd[mode] === "-c" ? cmd[mode + 1] : mode >= 0 || cmd.length === 1 ? stdin() : undefined);
 	}
+	const c = shellScriptIndex(cmd);
+	if (c >= 0) return commandString(command, start, cmd[c], c, stdin);
+	if (head === "eval") return commandString(command, start, cmd.slice(1).join(" "), 1, stdin);
 	if (SHELLS.has(head)) {
-		const file = shellFile(cmd), previous = commands[index - 1];
-		if (file) return files.get(documentPath(file));
-		return command.documents.at(-1)?.body ?? (previous?.pipe ? pipedDocuments(previous).at(-1)?.body : undefined);
+		const file = shellFile(cmd);
+		return file ? files.get(documentPath(file)) : stdin();
 	}
 	if ([".", "source"].includes(head)) return files.get(documentPath(cmd[1] ?? ""));
-	const body = command.documents.at(-1)?.body;
-	if (body !== undefined && documentReader(command)) {
-		const paths = command.redirects.filter(outputRedirect).map(r => r.target);
-		if (head === "tee") paths.push(...cmd.slice(1).filter(arg => !arg.startsWith("-")));
-		for (const path of paths.filter(Boolean)) files.set(documentPath(path), body);
-	}
+	rememberDocument(command, cmd, files);
 	return files.get(documentPath(cmd[0] ?? ""));
 }
 

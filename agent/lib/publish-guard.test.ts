@@ -45,7 +45,7 @@ const safe = [
 	"gh api graphql -f 'query=query { viewer { login } }'", "gh api /graphql --raw-field='query={ viewer { login } }'",
 	"gh api graphql -F 'query=query($owner: String!) { repositoryOwner(login: $owner) { id } }' -f owner=o",
 	"gh issue edit 1 --remove-label bug --add-assignee @me", "gh pr edit 1 --add-reviewer dev --remove-reviewer bot",
-	"gh pr update-branch 1", "gh pr merge 1 --squash --delete-branch", "gh pr review 1 --approve",
+	"gh pr checkout 1 -b feat", "gh issue develop 1 -b main", "gh pr update-branch 1", "gh pr merge 1 --squash --delete-branch", "gh pr review 1 --approve",
 	"gh api repos/o/r/pulls/1/merge -XPUT", "gh api repos/o/r/pulls/1/merge --method PUT -f merge_method=squash",
 	"gh api repos/o/r/issues/1/labels -XPOST -f 'labels[]=bug'", "gh api repos/o/r/issues/1/labels/bug -XDELETE",
 	"gh api repos/o/r/issues/1/assignees -XDELETE -f 'assignees[]=dev'",

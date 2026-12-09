@@ -137,6 +137,13 @@ test("heredocs passed to a shell as source or expanded by the shell are still cl
 		"eval \"$(cat <<EOF\ncratis chronicle observers replay x\nEOF\n)\"",
 		"sh -c \"$(cat <<EOF\ncratis chronicle observers replay x\nEOF\n)\"",
 		"git -c alias.x=foo commit -F - <<EOF\n$(cratis chronicle observers replay x)\nEOF",
+		...["ssh host", "ksh", "fish", "ssh -o BatchMode=yes host bash -s", "kubectl exec -i p -- bash", "docker exec -i c sh",
+			"git bisect run bash", "git rebase --exec bash -i HEAD~1", "git rebase -x sh HEAD~1", "git submodule foreach bash",
+			"git -c alias.x=sh x", "git -c core.pager=sh log", "xargs -I{} sh -c {}"].map(cmd => `${cmd} <<'EOF'\ncratis chronicle observers replay x\nEOF`),
+		"cat <<'EOF' | ssh host\ncratis chronicle observers replay x\nEOF",
+		"python3 - <<EOF\nimport os\nos.system(\"cratis chronicle observers replay x\")\nEOF",
+		...["bash < replay.sh", "bash replay.sh", "sh replay.sh", "source replay.sh", ". replay.sh", "chmod +x replay.sh && ./replay.sh"].map(run =>
+			`cat > replay.sh <<'EOF'\ncratis chronicle observers replay x\nEOF\n${run}`),
 	]) assert.ok(found(c).length > 0, c);
 });
 
