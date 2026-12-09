@@ -129,7 +129,7 @@ function mainCommandRule(command: string): Rule | undefined {
 			&& recursiveAssignmentPattern(part)) {
 			return rule("credential-search", "Search for a specific non-secret key instead of recursively printing credential assignments.");
 		}
-		if (/\bdocker\s+inspect\b/.test(part) && !/--format(?:=|\s)/.test(part)) return rule("docker-inspect", "Use `docker inspect --format '{{.Config.Image}}'` for a non-secret field.");
+		if (/\bdocker\s+inspect\b/.test(part) && !/--format(?:=|\s)/.test(part)) return rule("docker-inspect", "Use `docker inspect --format '{{.Image}}'` for a non-secret field.");
 		if ((/\b(?:cat|less|head|tail|bat|more)\s/.test(part) || /\bgrep\b.*(?:\s-[A-Za-z]*[rR][A-Za-z]*\b|\s--recursive\b)/.test(part) || /\bbase64\b[^;\n|&]*(?:\s-(?:d|D|--decode)\b|--decode\b)[^;\n|&]*</.test(part)) && FILE.test(part)) {
 			return rule("credential-file", "Request a non-secret field or file metadata (`ls -l PATH`); do not print credential files.");
 		}
@@ -141,7 +141,7 @@ function mainCommandRule(command: string): Rule | undefined {
 }
 
 const ENVIRONMENT = rule("environment", "Name the non-secret variable you need instead of dumping the environment.");
-const DOCKER_INSPECT = rule("docker-inspect", "Use `docker inspect --format '{{.Config.Image}}'` for a non-secret field.");
+const DOCKER_INSPECT = rule("docker-inspect", "Use `docker inspect --format '{{.Image}}'` for a non-secret field.");
 
 // Keep the already-guarded env/inspect forms without interpreting runner arguments.
 const BARE_ENV = /(?:^|[\s('"`/=])env[ \t]*(?:-0[ \t]*)?(?=$|[\n;|&<>\)'"`])/;
@@ -152,12 +152,20 @@ function baselineRule(command: string): Rule | undefined {
 	return raw ?? joined ?? (BARE_ENV.test(dequoted) ? ENVIRONMENT : undefined) ?? (INSPECT.test(dequoted) ? DOCKER_INSPECT : undefined);
 }
 
-const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-const SECRET_NAME = /TOKEN|KEY|SECRET|PASSWORD|PAT|CREDENTIAL/i;
+const PRINTENV_NAMES = new Set([
+	"HOME", "PATH", "SHELL", "USER", "LOGNAME", "LANG", "TERM", "PWD", "OLDPWD", "TMPDIR", "HOSTNAME", "EDITOR", "CI",
+	"GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_SHA", "RUNNER_OS", "NODE_ENV", "DOTNET_ROOT", "DOTNET_CLI_TELEMETRY_OPTOUT",
+	"PI_MODEL", "PI_PROVIDER", "PI_SESSION_ID", "PI_ORCH_ID", "PI_CODING_AGENT_DIR",
+]);
+const SENSITIVE_NAME = /TOKEN|KEY|SECRET|PASS|AUTH|CRED|PAT\b|(?:^|_)PAT_|DSN|JWT|COOKIE|SESSION_TOKEN|WEBHOOK|CONNECTION/i;
+function allowedEnvName(name: string): boolean {
+	if (PRINTENV_NAMES.has(name) || /^LC_[A-Z0-9_]+$/.test(name)) return true;
+	return /^(?:PI|CRATIS)_[A-Za-z0-9_]+$/.test(name) && !SENSITIVE_NAME.test(name) && !isSecretKey(name);
+}
+
 function namedPrintenv(words: string[], output: string | undefined): boolean {
 	const [name, ...names] = words;
-	return name === "printenv" && names.length > 0 && (!output || output === "/dev/null")
-		&& names.every(word => ENV_NAME.test(word) && !SECRET_NAME.test(word) && !isSecretKey(word));
+	return name === "printenv" && names.length > 0 && (!output || output === "/dev/null") && names.every(allowedEnvName);
 }
 
 function countPipe(input: string): boolean {
@@ -167,7 +175,8 @@ function countPipe(input: string): boolean {
 	if (!filter || filter.output) return false;
 	const [command, option, pattern, ...rest] = filter.words.map(word => word.text);
 	if (command === "wc") return option === "-l" && pattern === undefined;
-	return command === "grep" && (option === "-c" || option === "--count") && pattern !== undefined && !pattern.startsWith("-") && !rest.length;
+	// Test only for the name's presence, never for characters of its value.
+	return command === "grep" && option === "-c" && !rest.length && /^\^[A-Za-z_][A-Za-z0-9_]*=$/.test(pattern ?? "");
 }
 
 function azCount([az, keyvault, secret, list, ...options]: string[]): boolean {
@@ -188,15 +197,18 @@ function azCount([az, keyvault, secret, list, ...options]: string[]): boolean {
 	return query;
 }
 
-const INSPECT_FIELD = /^\{\{-?\s*((?:\.[a-zA-Z]\w*)+)\s*-?\}\}$/;
+const INSPECT_FORMATS = new Set([
+	"{{.State.Status}}", "{{.State.Running}}", "{{.State.Health.Status}}", "{{.Id}}", "{{.Name}}",
+	"{{.Image}}", "{{.Created}}", "{{.RestartCount}}", "{{.NetworkSettings.IPAddress}}",
+]);
 function fieldInspect([docker, inspect, ...args]: string[]): boolean {
 	if (docker !== "docker" || inspect !== "inspect") return false;
 	let target = false, format = false;
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
 		if (arg === "--format" || arg === "-f" || arg.startsWith("--format=")) {
-			const field = INSPECT_FIELD.exec(arg.startsWith("--format=") ? arg.slice(9) : args[++i] ?? "")?.[1];
-			if (format || !field || /\.(?:Env(?:\.|$)|(?:Container)?Config$)/.test(field)) return false;
+			const template = arg.startsWith("--format=") ? arg.slice(9) : args[++i];
+			if (format || !INSPECT_FORMATS.has(template)) return false;
 			format = true;
 		} else if (/^[a-zA-Z0-9][a-zA-Z0-9_./:-]*$/.test(arg)) target = true;
 		else return false;
