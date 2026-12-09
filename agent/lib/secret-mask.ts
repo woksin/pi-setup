@@ -20,7 +20,7 @@
  * tool arguments, tool details, streaming updates and user_bash (!/!!) output are not covered
  * (user_bash only exposes the command before execution). output-cap masks before offload;
  * oversized offloads are omitted. PEM/Secret sections over 64 KiB are conservatively hidden.
- * Command matching is conservative regex, not a full shell interpreter.
+ * Command matching is limited to literal invocations and selected shell projections, not full shell evaluation.
  * Logs contain counts/kinds only, never commands or credential values.
  */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -29,6 +29,7 @@ import { isIP } from "node:net";
 import { shellGuard } from "./shell-invocations.ts";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { dequoteShell, literalLocalCommand, withoutInertData } from "../extensions/cratis-cli-guard.ts";
 import { isGuardOff } from "./guards.ts";
 import { MAX_FINDINGS, resultNotice } from "./secret-mask-diagnostics.ts";
 import type { Finding } from "./secret-mask-diagnostics.ts";
@@ -100,7 +101,7 @@ function recursiveAssignmentPattern(command: string): boolean {
 }
 
 /** Deliberately do not treat a pipe to jq/grep as proof that a credential dump is safe. */
-export function commandRule(command: string): Rule | undefined {
+function mainCommandRule(command: string): Rule | undefined {
 	for (const part of command.split(/[;\n|&]/)) {
 		if (/\bgit\b[^;\n|&]*\bgrep\b/.test(part)) continue;
 		const kubectl = /\bkubectl\b([\s\S]*)/.exec(part)?.[1];
@@ -128,7 +129,7 @@ export function commandRule(command: string): Rule | undefined {
 			&& recursiveAssignmentPattern(part)) {
 			return rule("credential-search", "Search for a specific non-secret key instead of recursively printing credential assignments.");
 		}
-		if (/\bdocker\s+inspect\b/.test(part) && !/--format(?:=|\s)/.test(part)) return rule("docker-inspect", "Use `docker inspect --format '{{.Config.Image}}'` for a non-secret field.");
+		if (/\bdocker\s+inspect\b/.test(part) && !/--format(?:=|\s)/.test(part)) return rule("docker-inspect", "Use `docker inspect --format '{{.Image}}'` for a non-secret field.");
 		if ((/\b(?:cat|less|head|tail|bat|more)\s/.test(part) || /\bgrep\b.*(?:\s-[A-Za-z]*[rR][A-Za-z]*\b|\s--recursive\b)/.test(part) || /\bbase64\b[^;\n|&]*(?:\s-(?:d|D|--decode)\b|--decode\b)[^;\n|&]*</.test(part)) && FILE.test(part)) {
 			return rule("credential-file", "Request a non-secret field or file metadata (`ls -l PATH`); do not print credential files.");
 		}
@@ -137,6 +138,93 @@ export function commandRule(command: string): Rule | undefined {
 		for (const [pattern, matched] of DUMPERS) if (pattern.test(part)) return matched;
 	}
 	return undefined;
+}
+
+const ENVIRONMENT = rule("environment", "Name the non-secret variable you need instead of dumping the environment.");
+const DOCKER_INSPECT = rule("docker-inspect", "Use `docker inspect --format '{{.Image}}'` for a non-secret field.");
+
+// Keep the already-guarded env/inspect forms without interpreting runner arguments.
+const BARE_ENV = /(?:^|[\s('"`/=])env[ \t]*(?:-0[ \t]*)?(?=$|[\n;|&<>\)'"`])/;
+const INSPECT = /\bdocker\b[^;\n|&]*\binspect\b/;
+function baselineRule(command: string): Rule | undefined {
+	const dequoted = dequoteShell(command);
+	const raw = mainCommandRule(command), joined = mainCommandRule(dequoted);
+	return raw ?? joined ?? (BARE_ENV.test(dequoted) ? ENVIRONMENT : undefined) ?? (INSPECT.test(dequoted) ? DOCKER_INSPECT : undefined);
+}
+
+const PRINTENV_NAMES = new Set([
+	"HOME", "PATH", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "PWD", "OLDPWD", "TMPDIR", "HOSTNAME", "EDITOR", "CI",
+	"GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_SHA", "RUNNER_OS", "NODE_ENV", "DOTNET_ROOT", "DOTNET_CLI_TELEMETRY_OPTOUT",
+	"PI_MODEL", "PI_PROVIDER", "PI_SESSION_ID", "PI_ORCH_ID", "PI_CODING_AGENT_DIR",
+]);
+function namedPrintenv(words: string[], output: string | undefined): boolean {
+	const [name, ...names] = words;
+	return name === "printenv" && names.length > 0 && (!output || output === "/dev/null") && names.every(word => PRINTENV_NAMES.has(word));
+}
+
+function countPipe(input: string): boolean {
+	const pipe = /^(?:env|printenv)[ \t]*\|[ \t]*([^\n]+)$/.exec(input.trim());
+	if (!pipe) return false;
+	const filter = literalLocalCommand(pipe[1]);
+	if (!filter || filter.output) return false;
+	const [command, option, pattern, ...rest] = filter.words.map(word => word.text);
+	if (command === "wc") return option === "-l" && pattern === undefined;
+	// Test only for the name's presence, never for characters of its value.
+	return command === "grep" && option === "-c" && !rest.length && /^\^[A-Za-z_][A-Za-z0-9_]*=$/.test(pattern ?? "");
+}
+
+function azCount([az, keyvault, secret, list, ...options]: string[]): boolean {
+	if (`${az} ${keyvault} ${secret} ${list}` !== "az keyvault secret list") return false;
+	let query = false;
+	const seen = new Set<string>();
+	for (let i = 0; i < options.length; i++) {
+		const [flag, attached] = options[i].split(/=(.*)/s, 2);
+		const value = attached ?? options[++i];
+		const key = flag === "-o" ? "--output" : flag;
+		if (seen.has(key)) return false;
+		seen.add(key);
+		if (key === "--query" && value === "length(@)") query = true;
+		else if (key === "--vault-name" && /^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(value ?? "")) continue;
+		else if (key === "--output" && /^(?:tsv|json|table|yaml)$/.test(value ?? "")) continue;
+		else return false;
+	}
+	return query;
+}
+
+const INSPECT_FORMATS = new Set([
+	"{{.State.Status}}", "{{.State.Running}}", "{{.State.Health.Status}}", "{{.Id}}", "{{.Name}}",
+	"{{.Image}}", "{{.Created}}", "{{.RestartCount}}", "{{.NetworkSettings.IPAddress}}",
+]);
+function fieldInspect([docker, inspect, ...args]: string[]): boolean {
+	if (docker !== "docker" || inspect !== "inspect") return false;
+	let target = false, format = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--format" || arg === "-f" || arg.startsWith("--format=")) {
+			const template = arg.startsWith("--format=") ? arg.slice(9) : args[++i];
+			if (format || !INSPECT_FORMATS.has(template)) return false;
+			format = true;
+		} else if (/^[a-zA-Z0-9][a-zA-Z0-9_./:-]*$/.test(arg)) target = true;
+		else return false;
+	}
+	return target && format;
+}
+
+function allowsLiteral(command: string): boolean {
+	if (countPipe(command)) return true;
+	const parsed = literalLocalCommand(command);
+	if (!parsed) return false;
+	const words = parsed.words.map(word => word.text);
+	if (namedPrintenv(words, parsed.output)) return true;
+	return !parsed.output && (azCount(words) || fieldInspect(words));
+}
+
+export function commandRule(command: string): Rule | undefined {
+	const baseline = baselineRule(command);
+	if (!baseline) return;
+	const withoutData = withoutInertData(command);
+	if (withoutData !== undefined && !baselineRule(withoutData)) return;
+	if (!allowsLiteral(command)) return baseline;
 }
 
 export function blockReason(matched: Rule): string {

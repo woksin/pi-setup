@@ -40,7 +40,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { cratisHookActive, cratisReadOnlyCommands, cratisVerdict, spawnRunner } from "../lib/cratis-hooks-detect.ts";
 import type { CratisRunner } from "../lib/cratis-hooks-detect.ts";
 import { isGuardOff } from "../lib/guards.ts";
@@ -91,6 +91,245 @@ export interface CratisInvocation {
 	text: string;
 	path: string;
 	readOnly: boolean;
+}
+
+interface HereDocument { delimiter: string; tabs: boolean; quoted: boolean; body: string }
+export interface Redirect { operator: string; target: string }
+export interface ShellCommand {
+	words: string[];
+	redirects: Redirect[];
+	substitutions: { word: number; commands: ShellCommand[]; doubleQuoted: boolean }[];
+	dynamic: Set<number>;
+	documents: HereDocument[];
+	pipe: boolean;
+}
+
+const newCommand = (): ShellCommand => ({
+	words: [], redirects: [], substitutions: [], dynamic: new Set(), documents: [], pipe: false,
+});
+const REDIRECT = /(?:[0-9]+|&)?(?:<<<|<<-?|<>|<&|>>|>\||>&|>|<)/y;
+
+/** The words, literal redirects and substitutions of simple shell commands; heredoc text is not tokenized as code. */
+export function shellCommands(input: string): ShellCommand[] {
+	return shellList(input, 0, 0).commands;
+}
+
+function shellList(input: string, start: number, depth: number, stop?: string): { commands: ShellCommand[]; end: number } {
+	const commands: ShellCommand[] = [], pending: HereDocument[] = [];
+	let i = start, groups = 0, command = newCommand();
+	let word = "", inWord = false, dynamic = false, quoted = false, quote = "", redirect = "";
+	const endWord = () => {
+		if (!inWord) return;
+		if (/^(?:[0-9]+)?<<-?$/.test(redirect)) {
+			const doc = { delimiter: word, tabs: redirect.endsWith("-"), quoted, body: "" };
+			pending.push(doc);
+			command.documents.push(doc);
+		} else if (redirect) command.redirects.push({ operator: redirect, target: dynamic ? "" : word });
+		else {
+			if (dynamic) command.dynamic.add(command.words.length);
+			command.words.push(word);
+		}
+		word = redirect = "";
+		inWord = dynamic = quoted = false;
+	};
+	const endCommand = (pipe = false) => {
+		endWord();
+		command.pipe = pipe;
+		if (command.words.length || command.redirects.length || command.substitutions.length || command.documents.length) commands.push(command);
+		command = newCommand();
+		redirect = "";
+	};
+	const readDocuments = () => {
+		for (const doc of pending) {
+			const start = i;
+			let bodyEnd = input.length;
+			while (i < input.length) {
+				const newline = input.indexOf("\n", i);
+				const end = newline < 0 ? input.length : newline;
+				const line = input.slice(i, end);
+				const matched = (doc.tabs ? line.replace(/^\t+/, "") : line) === doc.delimiter;
+				if (matched) bodyEnd = i;
+				i = newline < 0 ? end : end + 1;
+				if (matched) break;
+			}
+			doc.body = input.slice(start, bodyEnd);
+		}
+		pending.length = 0;
+	};
+	for (; i < input.length;) {
+		const c = input[i], next = input[i + 1];
+		if (!quote && c === stop && !groups) break;
+		REDIRECT.lastIndex = i;
+		const operator = !quote && !inWord ? REDIRECT.exec(input)?.[0] : undefined;
+		if (c === "\\" && quote !== "'" && next === "\n") {
+			i += 2;
+		} else if (c === "\\" && (!quote || (quote === '"' && '$`"\\'.includes(next ?? "")))) {
+			word += next ?? "";
+			inWord = quoted = true;
+			i += 2;
+		} else if (c === quote) {
+			quote = "";
+			i++;
+		} else if (quote !== "'" && !/^(?:[0-9]+)?<<-?$/.test(redirect) && depth < 8 &&
+			(c === "`" || (c === "$" && next === "(" && input[i + 2] !== "("))) {
+			const sub = shellList(input, i + (c === "`" ? 1 : 2), depth + 1, c === "`" ? "`" : ")");
+			command.substitutions.push({ word: redirect ? -1 : command.words.length, commands: sub.commands });
+			word += c === "`" ? "``" : "$()";
+			inWord = dynamic = true;
+			i = sub.end + 1;
+		} else if (c === "$" && quote !== "'" && !/^(?:[0-9]+)?<<-?$/.test(redirect)) {
+			dynamic = inWord = true;
+			word += c;
+			i++;
+		} else if (quote) {
+			word += c;
+			i++;
+		} else if (c === "'" || c === '"') {
+			quote = c;
+			inWord = quoted = true;
+			i++;
+		} else if (c === "#" && !inWord) {
+			const nextLine = input.indexOf("\n", i);
+			i = nextLine < 0 ? input.length : nextLine;
+		} else if (operator) {
+			redirect = operator;
+			i += operator.length;
+		} else if (c === "<" || c === ">") {
+			endWord(); // retry at the start of a redirect word
+		} else if (/[;&|\n()]/.test(c)) {
+			const pair = ["&&", "||", "|&"].includes(c + next);
+			endCommand(c === "|" && next !== "|");
+			i += pair ? 2 : 1;
+			if (c === "(") groups++;
+			if (c === ")" && groups) groups--;
+			if (c === "\n" && pending.length) readDocuments();
+		} else if (c === " " || c === "\t") {
+			endWord();
+			i++;
+		} else {
+			if (c === "$" || c === "`" || /[*?\[]/.test(c)) dynamic = true;
+			word += c;
+			inWord = true;
+			i++;
+		}
+	}
+	endCommand();
+	return { commands, end: i };
+}
+
+/** A second baseline pass joins shell words split by quotes and escapes. */
+export const dequoteShell = (text: string): string => text.replace(/\\\n/g, "").replace(/["'\\]/g, "");
+
+interface LiteralWord { text: string; quoted: boolean }
+interface LiteralCommand {
+	words: LiteralWord[];
+	output?: string;
+	document?: { delimiter: string; quoted: boolean; tabs: boolean };
+}
+
+// This recognizes an allowlist grammar, not arbitrary shell. Expansions, shell
+// operators other than these redirects, and concatenated words fail closed.
+const LITERAL_TOKEN = /[ \t]+|(<<-?|>>?)|(--[a-z-]+=)?('([^']*)'|"([^"$`\\]*)")|([a-zA-Z0-9_./:@%+,=-]+)/y;
+const literalPath = (word: string) => /^(?!-)[a-zA-Z0-9_./-]+$/.test(word);
+function literalHeader(input: string): { command: LiteralCommand; rest: string } | undefined {
+	const command: LiteralCommand = { words: [] };
+	let at = 0, redirect = "";
+	while (at < input.length && input[at] !== "\n") {
+		LITERAL_TOKEN.lastIndex = at;
+		const m = LITERAL_TOKEN.exec(input);
+		if (!m) return;
+		at = LITERAL_TOKEN.lastIndex;
+		if (/^[ \t]/.test(m[0])) continue;
+		if (m[1]) {
+			if (redirect) return;
+			redirect = m[1];
+			continue;
+		}
+		if (at < input.length && !/[ \t\n<>]/.test(input[at])) return;
+		const word = { text: m[6] ?? (m[2] ?? "") + (m[4] ?? m[5] ?? ""), quoted: !!m[3] };
+		if (!redirect && /^[0-9]+$/.test(word.text) && /[<>]/.test(input[at] ?? "")) return;
+		if (!redirect) command.words.push(word);
+		else if (redirect.startsWith("<<")) {
+			if (command.document || !/^[a-zA-Z_]\w*$/.test(word.text)) return;
+			command.document = { delimiter: word.text, quoted: word.quoted, tabs: redirect.endsWith("-") };
+		} else {
+			if (command.output !== undefined || !literalPath(word.text)) return;
+			command.output = word.text;
+		}
+		redirect = "";
+	}
+	if (!redirect && command.words.length) return { command, rest: input.slice(at) };
+}
+
+/** A single literal command, with an optional stdout redirect, and nothing after it. */
+export function literalLocalCommand(input: string): LiteralCommand | undefined {
+	const parsed = literalHeader(input);
+	if (parsed && !parsed.rest.trim() && !parsed.command.document) return parsed.command;
+}
+
+function literalBody(doc: NonNullable<LiteralCommand["document"]>, input: string): boolean {
+	if (!input.startsWith("\n")) return false;
+	const lines = input.slice(1).split("\n");
+	const end = lines.findIndex(line => (doc.tabs ? line.replace(/^\t+/, "") : line) === doc.delimiter);
+	if (end < 0 || lines.slice(end + 1).some(line => line.trim())) return false;
+	return doc.quoted || !lines.slice(0, end).some(line => /[$`\\]/.test(line));
+}
+
+const MESSAGE = /^(?:-m|--message)$/;
+const BODY = /^(?:-b|--body|-t|--title|--notes)$/;
+const BODY_FILE = /^(?:-F|--file|--body-file|--notes-file)$/;
+function maskMessage(words: LiteralWord[], accepts: RegExp, stdin: boolean): string | undefined {
+	const [flag, operand] = words;
+	if (!flag) return;
+	const [key] = flag.text.split("=", 1);
+	if (stdin && BODY_FILE.test(key)) {
+		if (words.length === 1 && flag.text === `${key}=-` || words.length === 2 && flag.text === key && operand.text === "-") return key;
+	} else if (accepts.test(key)) {
+		if (words.length === 1 && flag.quoted && flag.text.startsWith(`${key}=`)) return key;
+		if (words.length === 2 && flag.text === key && operand.quoted) return key;
+	}
+}
+
+function maskGh(words: LiteralWord[], stdin: boolean): string | undefined {
+	const [group, verb, ...rest] = words.map(w => w.text);
+	if (!/^(?:pr (?:create|edit|comment|review)|issue (?:create|edit|comment)|release (?:create|edit))$/.test(`${group} ${verb}`)) return;
+	const positional = /^[A-Za-z0-9_.-]+$/.test(rest[0] ?? "") && !rest[0].startsWith("-") ? 1 : 0;
+	const options: string[] = [];
+	for (let i = 2 + positional; i < words.length;) {
+		const n = words[i].text.includes("=") ? 1 : 2;
+		const flag = maskMessage(words.slice(i, i + n), BODY, stdin);
+		if (!flag) return;
+		options.push(flag);
+		i += n;
+	}
+	if (options.length) return [group, verb, ...rest.slice(0, positional), ...options].join(" ");
+}
+
+function maskSink({ words, document, output }: LiteralCommand): string | undefined {
+	const [head, ...args] = words;
+	const [a, b] = args.map(w => w.text);
+	if (document && output && head.text === "cat" && !args.length) return "cat";
+	if (document && head.text === "tee" && !output && args.length && args.every(w => literalPath(w.text))) return `tee ${args.map(w => w.text).join(" ")}`;
+	if (output && !document && ["printf", "echo"].includes(head.text) && args.some(w => w.quoted)) {
+		return [head.text, ...args.map(w => w.quoted ? "data" : w.text)].join(" ");
+	}
+	if (output) return;
+	if (head.text === "lanes" && a === "send" && !document && b === "-m" && args.length === 3 && args[2].quoted) return "lanes send -m";
+	if (head.text === "git" && a === "commit" && maskMessage(args.slice(1), MESSAGE, !!document)) return "git commit";
+	if (head.text === "gh" || head.text === "pi-publish") {
+		const gh = maskGh(head.text === "pi-publish" && a === "gh" ? args.slice(1) : args, !!document);
+		if (gh) return `${head.text} ${gh}`;
+	}
+}
+
+/** Remove only proven data operands of one literal, local non-executing sink. */
+export function withoutInertData(input: string): string | undefined {
+	const parsed = literalHeader(input);
+	if (!parsed) return;
+	const { command, rest } = parsed;
+	if (command.document ? !literalBody(command.document, rest) : !!rest.trim()) return;
+	const header = maskSink(command);
+	if (header !== undefined) return header + (command.output ? ` > ${command.output}` : "");
 }
 
 const STDIN_FILE_FLAGS = ["-F", "--file", "--body-file", "--notes-file", "--input"];
@@ -393,7 +632,7 @@ function classify(args: string[], extraReadOnly: ReadonlySet<string>): { path: s
 }
 
 /** Find every `cratis chronicle` invocation in command position and classify it. */
-export function classifyCratisInvocations(command: string, depth = 0, extraReadOnly: readonly string[] = []): CratisInvocation[] {
+function classifyMain(command: string, depth = 0, extraReadOnly: readonly string[] = []): CratisInvocation[] {
 	const extra = new Set(extraReadOnly.map(normalizePath));
 	const found: CratisInvocation[] = [];
 	if (depth > 4 || !/cratis/i.test(command)) return found;
@@ -403,15 +642,52 @@ export function classifyCratisInvocations(command: string, depth = 0, extraReadO
 		const head = (cmd[0] ?? "").split("/").pop() ?? "";
 		if (SHELLS.has(head)) {
 			const c = cmd.indexOf("-c");
-			if (c !== -1 && cmd[c + 1]) found.push(...classifyCratisInvocations(cmd[c + 1], depth + 1, extraReadOnly));
+			if (c !== -1 && cmd[c + 1]) found.push(...classifyMain(cmd[c + 1], depth + 1, extraReadOnly));
 		} else if (head === "eval") {
-			found.push(...classifyCratisInvocations(cmd.slice(1).join(" "), depth + 1, extraReadOnly));
+			found.push(...classifyMain(cmd.slice(1).join(" "), depth + 1, extraReadOnly));
 		} else if (head === "cratis") {
 			const verdict = classify(cmd.slice(1), extra);
 			if (verdict) found.push({ text: cmd.join(" "), ...verdict });
 		}
 	}
 	return found;
+}
+
+// Keep explicit Cratis invocations in arbitrary runner payloads in scope without
+// guessing which tools execute arguments. Do not use this scan to remove main's verdicts.
+function additionalInvocations(text: string, extra: ReadonlySet<string>): CratisInvocation[] {
+	const found: CratisInvocation[] = [];
+	for (const fragment of text.split(/[;|&\n]/)) {
+		if (/^\s*#/.test(fragment)) continue;
+		for (const match of fragment.matchAll(/(?:^|[\s(="'`])(?:[\w./-]+\/)?cratis[ \t]+((?:-[^\s]+[ \t]+)*(?:chronicle|prologue)\b[^()<>"'`]*)/g)) {
+			const verdict = classify(match[1].trim().split(/\s+/), extra);
+			if (verdict) found.push({ text, ...verdict });
+		}
+	}
+	return found;
+}
+
+function baselineInvocations(text: string, depth: number, extraReadOnly: readonly string[]): CratisInvocation[] {
+	const dequoted = dequoteShell(text), extra = new Set(extraReadOnly.map(normalizePath));
+	const raw = classifyMain(text, depth, extraReadOnly);
+	const joined = dequoted !== text ? classifyMain(dequoted, depth, extraReadOnly) : [];
+	for (const invocation of [...joined, ...additionalInvocations(dequoted, extra)]) {
+		if (!raw.some(i => i.path === invocation.path && i.readOnly === invocation.readOnly)) raw.push(invocation);
+	}
+	return raw;
+}
+
+export function classifyCratisInvocations(command: string, depth = 0, extraReadOnly: readonly string[] = []): CratisInvocation[] {
+	if (depth > 4) return [];
+	const baseline = baselineInvocations(command, depth, extraReadOnly);
+	if (!baseline.length) return baseline;
+	const withoutData = withoutInertData(command);
+	return withoutData === undefined ? baseline : baselineInvocations(withoutData, depth, extraReadOnly);
+}
+
+function hasAmbiguousContexts(command: string): boolean {
+	const text = dequoteShell(command);
+	return /\bkubectl\b/.test(text) && [...text.matchAll(/(?:^|[ \t])--context(?:=|[ \t]+)\S+/g)].length > 1;
 }
 
 function activeContext(): Promise<string> {
@@ -580,9 +856,10 @@ export default function (pi: ExtensionAPI) {
 	const guard = (envelopeToolName: string) => shellGuard(async (event, ctx, executionCwd) => {
 		if (event.toolName !== "bash") return undefined;
 		const command = String((event.input as { command?: unknown }).command ?? "");
-		if (!/cratis/.test(command)) return undefined;
+		const dequoted = dequoteShell(command);
+		if (!/cratis/.test(dequoted)) return undefined;
 
-		const config = /chronicle/.test(command) ? loadProductionConfig() : DEFAULT_PRODUCTION_CONFIG;
+		const config = /chronicle/.test(dequoted) ? loadProductionConfig() : DEFAULT_PRODUCTION_CONFIG;
 		const cratis = { run: cratisRunner, tools: () => pi.getAllTools() };
 		const cratisActive = cratisHookActive("store-mutations", cratis);
 		const invocations = classifyCratisInvocations(command, 0, [...config.extraReadOnly, ...(cratisActive ? cratisReadOnlyCommands(cratis) ?? [] : [])]);
@@ -592,6 +869,10 @@ export default function (pi: ExtensionAPI) {
 			if (invocations.length > 0 && isOrchestrated(process.env, ctx.cwd)) orchLog("cratis", "allow", `read-only: ${invocations.map(i => i.text).join("; ")}`);
 			return undefined;
 		}
+		if (hasAmbiguousContexts(command)) return {
+			block: true,
+			reason: "cratis-cli-guard: cannot distinguish kubectl and Cratis --context flags. " + PRODUCTION_DENIAL_GUIDANCE,
+		};
 		if (isGuardOff("cratis")) return withoutConfirmation(risky, command, config, ctx);
 
 		if (cratisActive) {

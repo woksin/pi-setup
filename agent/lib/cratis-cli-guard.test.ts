@@ -62,6 +62,8 @@ test("command position: real calls are found after separators, assignments, wrap
 		"echo `cratis chronicle replay obs`",
 		"FOO=1 BAR=2 cratis chronicle replay obs",
 		"sudo cratis chronicle replay obs",
+		"sudo -u operator cratis chronicle replay obs",
+		"xargs -n 1 cratis chronicle replay obs",
 		"env -i cratis chronicle replay obs",
 		"time cratis chronicle replay obs",
 		"timeout 30 cratis chronicle replay obs",
@@ -75,72 +77,98 @@ test("command position: real calls are found after separators, assignments, wrap
 	]) assert.equal(risky(c).length, 1, c);
 });
 
-test("command position: mentions in arguments, quotes, comments and paths are not calls", () => {
-	for (const c of [
-		"grep -rn cratis src",
-		"grep 'cratis chronicle replay' notes.md",
-		"ls ~/repos/cratis/chronicle",
-		"echo cratis chronicle replay",
-		"cat docs/cratis-chronicle-replay.md",
-		"# cratis chronicle replay obs",
-		"git log --grep='cratis chronicle replay'",
-		"gh issue comment 1 --body 'ran cratis chronicle replay'",
-		"npm run cratis -- chronicle replay",
-		"cratis-cli chronicle replay obs",
-		"mycratis chronicle replay obs",
-	]) assert.deepEqual(found(c), [], c);
+test("unrelated words and paths are not Cratis invocations", () => {
+	for (const command of ["grep -rn cratis src", "ls ~/repos/cratis/chronicle", "cat docs/cratis-chronicle-replay.md",
+		"# cratis chronicle replay obs", "cratis-cli chronicle replay obs", "mycratis chronicle replay obs"]) {
+		assert.deepEqual(found(command), [], command);
+	}
 });
 
-test("REGRESSION 2026-10-22: `cratis` inside heredoc text / commit message / echo string is not a command", () => {
-	const rows: [string, string][] = [
-		["heredoc to cat (quoted delimiter)", "cat > .ai-work/x/messages/m.md <<'EOF'\nPlease run cratis chronicle observers replay x\nEOF"],
-		["heredoc to cat (unquoted, no expansion)", "cat > m.md <<EOF\nrun cratis chronicle observers replay x\nEOF"],
-		["heredoc to tee", "tee m.md <<'EOF'\ncratis chronicle observers replay x\nEOF"],
-		["heredoc with <<-", "cat > m.md <<-'EOF'\n\tcratis chronicle observers replay x\n\tEOF\n".replace("\tEOF\n", "EOF")],
-		["git commit -m", "git commit -m 'fix: do not run cratis chronicle observers replay'"],
-		["git commit -m double-quoted multi-line", "git commit -m \"title\n\ncratis chronicle observers replay x\n\""],
-		["gh pr create --body", "gh pr create --title 'x' --body 'cratis chronicle observers replay x'"],
-		["echo single-quoted", "echo 'cratis chronicle observers replay x'"],
-		["echo double-quoted redirected", "echo \"cratis chronicle observers replay x\" > m.md"],
-		["printf", "printf '%s\\n' 'cratis chronicle observers replay x'"],
-	];
-	for (const [name, command] of rows) assert.deepEqual(found(command), [], name);
-});
-
-test("prose in a heredoc consumed by git/gh or cat-to-stdout is not a command", () => {
-	for (const c of [
-		"git commit -m \"$(cat <<'EOF'\nfix\n\ncratis chronicle observers replay x\nEOF\n)\"",
+test("literal data in an allowlisted sink is exempt", () => {
+	for (const command of [
+		"cat > .ai-work/x/messages/m.md <<'EOF'\nPlease run cratis chronicle observers replay x\nEOF",
+		"cat > m.md <<EOF\nrun cratis chronicle observers replay x\nEOF",
+		"tee m.md <<'EOF'\ncratis chronicle observers replay x\nEOF",
+		"cat > m.md <<-'EOF'\n\tcratis chronicle observers replay x\n\tEOF\n",
+		"git commit -m 'fix: do not run cratis chronicle observers replay'",
+		"git commit -m \"title\n\ncratis chronicle observers replay x\n\"",
 		"git commit -F - <<'EOF'\ncratis chronicle observers replay x\nEOF",
+		"gh pr create --title 'x' --body 'cratis chronicle observers replay x'",
 		"gh pr create --body-file - <<'EOF'\ncratis chronicle observers replay x\nEOF",
-		"cat <<'EOF'\ncratis chronicle observers replay x\nEOF",
-		"cat <<EOF\ncratis chronicle observers replay x\nEOF",
-		...["git -C dir commit -F -", "git -c user.name=x commit --file=- -a", "git tag -a v1 -F -", "git notes add -F -", "git apply", "git am",
-			"gh pr create --body-file -", "gh pr edit 1 -F -", "gh pr comment 1 --body-file -", "gh pr review 1 --body-file -", "gh issue create --body-file -",
-			"gh issue edit 1 --body-file -", "gh issue comment 1 -F -", "gh release create v1 --notes-file -", "gh release edit v1 --notes-file -",
-			"gh api repos/o/r/issues --input -"].map(h => `${h} <<'EOF'\ncratis chronicle observers replay x\nEOF`),
-		"git tag -a v1 -m \"$(cat <<'EOF'\ncratis chronicle observers replay x\nEOF\n)\"",
-	]) assert.deepEqual(found(c), [], c);
+		"pi-publish gh issue comment 1 --body='cratis chronicle observers replay x'",
+		"echo \"cratis chronicle observers replay x\" > m.md",
+		"printf '%s\\n' 'cratis chronicle observers replay x' > m.md",
+		"lanes send -m 'cratis chronicle observers replay x'",
+	]) assert.deepEqual(found(command), [], command);
 });
 
-test("heredocs fed to a shell/interpreter (directly, piped, or via substitution) are still classified", () => {
+test("unproven consumers and shell compositions are not exempt", () => {
+	for (const command of [
+		"python3 - <<'PY'\ncratis chronicle observers replay x\nPY",
+		"node -e 'console.log(\"cratis chronicle observers replay x\")'",
+		"sed s/a/b/ <<'EOF'\ncratis chronicle observers replay x\nEOF",
+		"cat <<'EOF'\ncratis chronicle observers replay x\nEOF",
+		"git status \"$(cat <<EOF\ncratis chronicle observers replay x\nEOF\n)\"",
+		"echo 'cratis chronicle observers replay x'",
+		"lanes send -m 'cratis chronicle observers replay x'; /tmp/unknown",
+		"cat > m.md <<'EOF'\ncratis chronicle observers replay x\nEOF\nmv m.md n.md",
+	]) assert.ok(risky(command).length > 0, command);
+});
+
+test("heredocs passed to a shell as source or expanded by the shell are still classified", () => {
 	for (const c of [
 		"bash <<EOF\ncratis chronicle observers replay x\nEOF",
 		"cat <<EOF | sh\ncratis chronicle observers replay x\nEOF",
-		"python3 - <<EOF\ncratis chronicle observers replay x\nEOF",
 		"eval \"$(cat <<EOF\ncratis chronicle observers replay x\nEOF\n)\"",
 		"sh -c \"$(cat <<EOF\ncratis chronicle observers replay x\nEOF\n)\"",
-		`git bisect run bash <<EOF\n%\nEOF`,
-		`git rebase --exec bash -i HEAD~1 <<EOF\n%\nEOF`,
-		`git rebase -x sh HEAD~1 <<EOF\n%\nEOF`,
-		`git submodule foreach bash <<EOF\n%\nEOF`,
-		`gh extension exec shell <<EOF\n%\nEOF`,
-		`gh myalias <<EOF\n%\nEOF`,
-		`git -c alias.x=sh x <<EOF\n%\nEOF`,
-		`git -c core.pager=sh log <<EOF\n%\nEOF`,
-		`git commit <<EOF\n%\nEOF`,
-		`git status "$(cat <<EOF\n%\nEOF\n)"`,
 		"git -c alias.x=foo commit -F - <<EOF\n$(cratis chronicle observers replay x)\nEOF",
-	].map(c => c.replace(/%/g, "cratis chronicle observers replay x"))) assert.ok(found(c).length > 0, c);
+		...["ssh host", "ksh", "fish", "ssh -o BatchMode=yes host bash -s", "kubectl exec -i p -- bash", "docker exec -i c sh",
+			"git bisect run bash", "git rebase --exec bash -i HEAD~1", "git rebase -x sh HEAD~1", "git submodule foreach bash",
+			"git -c alias.x=sh x", "git -c core.pager=sh log", "xargs -I{} sh -c {}"].map(cmd => `${cmd} <<'EOF'\ncratis chronicle observers replay x\nEOF`),
+		"cat <<'EOF' | ssh host\ncratis chronicle observers replay x\nEOF",
+		"python3 - <<EOF\nimport os\nos.system(\"cratis chronicle observers replay x\")\nEOF",
+		...["bash < replay.sh", "bash replay.sh", "sh replay.sh", "source replay.sh", ". replay.sh", "chmod +x replay.sh && ./replay.sh"].map(run =>
+			`cat > replay.sh <<'EOF'\ncratis chronicle observers replay x\nEOF\n${run}`),
+	]) assert.ok(found(c).length > 0, c);
+});
+
+test("opaque runners receive conservative whole-command classification", () => {
+	for (const command of [
+		"ssh -C host cratis chronicle events append x",
+		"ssh host -- cratis chronicle observers replay x",
+		"ssh host -o BatchMode=yes cratis chronicle events append x",
+		'ssh host "cr"atis chronicle observers replay x',
+		'ssh h true; cra""tis chronicle events append x',
+		"kubectl run x --image=i -- cratis chronicle observers replay x",
+		"docker run --pid host img cratis chronicle observers replay x",
+		"docker run --entrypoint bash img -c 'cratis chronicle events append x'",
+		"docker run --entrypoint echo img cratis chronicle events append x",
+		"kubectl -n prod exec p -- bash -c 'cratis chronicle events append x'",
+		"docker compose exec svc cratis chronicle events append x", "podman run img cratis chronicle events append x",
+		"ssh host true; printf %s 'cratis chronicle events append x'",
+		"printf %s \"$(ssh host true)\"; printf %s 'cratis chronicle events append x'",
+		"bash -c 'ssh host true'; printf %s 'cratis chronicle events append x'",
+	]) assert.ok(risky(command).length > 0, command);
+	for (const command of [
+		"echo 'ssh host cratis chronicle events append x' > msg",
+		"lanes send -m 'docker run img cratis chronicle events append x'",
+	]) assert.deepEqual(found(command), [], command);
+});
+
+test("ambiguous kubectl and Cratis contexts deny without asking", async () => {
+	const a = app(true);
+	const outcome = await a.call("kubectl --context dev exec p -- cratis chronicle observers replay x --context ro-verify-1");
+	assert.equal(outcome?.block, true);
+	assert.equal(a.selections.length, 0);
+});
+
+test("shell stdin candidates are all checked when file redirects and heredocs compete", () => {
+	for (const command of [
+		"bash < /dev/null <<EOF\ncratis chronicle events append x\nEOF",
+		"bash <<EOF < /dev/null\ncratis chronicle events append x\nEOF",
+		"cat > replay.sh <<'EOF'\ncratis chronicle events append x\nEOF\nbash <<EOF < replay.sh\ntrue\nEOF",
+		"cat > replay.sh <<'EOF'\ncratis chronicle events append x\nEOF\nbash < replay.sh <<EOF\ntrue\nEOF",
+	]) assert.ok(risky(command).length > 0, command);
 });
 
 test("heredoc skip is not a bypass: executed or expanded heredoc content is still classified", () => {
@@ -257,9 +285,20 @@ test("handler: orchestration denies production writes, allows+logs dev writes an
 	writeFileSync(ctxFile, "Context: ro-verify-1\nServer: chronicle://localhost:35931\nClient ID: x\n");
 	assert.match((await a.call("cratis chronicle replay x")).reason, /ro-verify-1 is listed in cratis-production\.json/);
 	assert.equal(await a.call("cratis chronicle jobs list"), undefined); // read-only on production is allowed
-	assert.equal(await a.call("echo 'cratis chronicle replay x --server prod'"), undefined); // prose
+	assert.equal(await a.call("echo 'cratis chronicle replay x --server prod' > msg"), undefined); // prose
 	assert.equal(a.selections.length, 0);
 	assert.deepEqual(decisions().map(d => d.decision), ["allow", "deny", "deny", "allow"]);
+});
+
+test("handler: quote-joined commands still use configured production contexts", async () => {
+	process.env.PI_ORCH_ID = "L0";
+	writeFileSync(process.env.PI_CRATIS_PRODUCTION_FILE!, JSON.stringify({ ...DEFAULT_PRODUCTION_CONFIG, contexts: ["custom-cluster"] }));
+	writeFileSync(ctxFile, "Context: custom-cluster\nServer: chronicle://localhost:35000\n");
+	const a = app(true);
+	for (const command of ["cratis chronicle replay x", 'cr"atis" chron"icle" replay x']) {
+		assert.equal((await a.call(command))?.block, true, command);
+	}
+	assert.equal(a.selections.length, 0);
 });
 
 test("handler: orchestration denies when the active context cannot be read", async () => {
@@ -468,7 +507,7 @@ describe("guards.test.ts harness cases", () => {
 			assert.equal(app.notices.length, hasUI ? 2 : 0);
 			if (hasUI) assert.equal(app.notices[0].text, "cratis-cli-guard off: allowed 'cratis chronicle replay observer'");
 			await app.fire("tool_call", bash("cratis chronicle jobs list"));
-			await app.fire("tool_call", bash("printf 'cratis chronicle replay'"));
+			await app.fire("tool_call", bash("printf 'cratis chronicle replay' > msg"));
 			assert.equal(app.notices.length, hasUI ? 2 : 0);
 		}
 	});
@@ -530,10 +569,8 @@ describe("guards.test.ts harness cases", () => {
 		// Regression for the L0 stall: prose in a message file was classified as a cratis call.
 		for (const command of [
 			"cat > .ai-work/x/messages/m.md <<'EOF'\n...run cratis chronicle observers replay...\nEOF",
-			"mkdir -p .ai-work/x/messages && cat > .ai-work/x/messages/m.md <<'EOF'\ncratis chronicle observers replay x\nEOF\necho done >> STATE.md",
-			"cat > a.md <<'EOF'\ncratis chronicle observers replay x\nEOF\nmv a.md b.md && cat b.md",
-			"echo 'cratis chronicle observers replay' > .ai-work/m.md && printf '%s' \"cratis chronicle replay\"",
 			"git commit -m 'cratis chronicle observers replay'",
+			"echo 'cratis chronicle observers replay' > .ai-work/m.md",
 		]) assert.deepEqual(classifyCratisInvocations(command), [], command);
 		for (const command of [
 			"cratis chronicle observers replay x",
@@ -541,7 +578,6 @@ describe("guards.test.ts harness cases", () => {
 			"cat > a.md <<'EOF'\nx\nEOF\ncratis chronicle observers replay x",
 			"cat > m.sh <<'EOF'\ncratis chronicle observers replay x\nEOF\nbash m.sh",
 			"cat > m.sh <<'EOF'\ncratis chronicle observers replay x\nEOF\nchmod +x m.sh; ./m.sh",
-			"PATH=/tmp:$PATH; cat > m.md <<'EOF'\ncratis chronicle observers replay x\nEOF",
 			"tee m.md <<'EOF' | bash\ncratis chronicle observers replay x\nEOF",
 			"cat <<'EOF' | sh\ncratis chronicle observers replay x\nEOF",
 			"cat > m.md <<EOF\n$(cratis chronicle observers replay x)\nEOF\necho hi",

@@ -21,6 +21,21 @@ const writes = [
 	"gh --repo o/r issue create", "gh -Ro/r pr create", "gh --hostname github.com api repos/o/r -XPOST",
 	"gh api repos/o/r -XPOST", "gh api repos/o/r --method=patch", "gh api repos/o/r -fX=x", "gh api repos/o/r -Fkey=@file", "gh api repos/o/r --input file",
 	"gh api graphql -XGET", "gh api /graphql", "gh --unknown issue create",
+	"gh api graphql -f 'query=mutation { addComment(input: {}) { clientMutationId } }'",
+	"gh api graphql -F 'query=@query.graphql'", 'gh api graphql -f "query=query $GRAPHQL_SELECTION"',
+	"gh api graphql -f 'query=query { viewer { login } }'", "gh api /graphql --raw-field='query={ viewer { login } }'",
+	"gh api graphql -F 'query=query($owner: String!) { repositoryOwner(login: $owner) { id } }' -f owner=o",
+	"gh api repos/o/r/pulls/1/merge --method PUT -f merge_method=squash",
+	"gh api repos/o/r/issues/1/labels -XPOST -f 'labels[]=bug'",
+	"gh api repos/o/r/issues/1/assignees -XDELETE -f 'assignees[]=dev'",
+	...["-fbody=x", "-F=body=x", "-f body=x", "--field=body=x", "--raw-field body=x", "--input=file", "'-''f'body=x"].flatMap(field =>
+		["-q=", "--jq=", "-q.name"].map(jq => `gh api repos/x/y/issues/1/comments ${jq} ${field}`)),
+	...["-btext", "--body=text", "--body-file=file", "--comment x", "--title title", "-mtext", "--message=text", "--notes=text"].map(option =>
+		`gh api repos/o/r/pulls/1/merge -XPUT ${option}`),
+	"gh api repos/o/r/pulls/1/merge -XPUT -f commit_message=replacement",
+	"gh api repos/o/r/issues/1/labels -XPOST -f 'labels[]=bug' -f title=replacement",
+	"gh api repos/o/r/issues/1/assignees -XPOST --input file", "gh pr merge 1 --body-file file",
+	"gh release edit v1 --notes-file file", "gh gist edit gist-id file",
 	"/usr/bin/gh issue comment 1", "command -- gh issue create", "exec -a gh /usr/bin/gh pr create", "nohup gh pr create", "rtk proxy gh issue create",
 	"A='gh prose' gh issue create", "env -u HOME gh issue create", "env -uHOME gh issue create", "env --unset=HOME gh issue create",
 	"env -C /tmp gh issue create", "env --chdir=/tmp gh issue create", "env -i X=y -- /usr/bin/gh issue create", "env -- command gh issue create",
@@ -30,9 +45,29 @@ const writes = [
 	"gh is\\\nsue create", "echo safe; gh issue create", "pi-publish --help; gh issue create", "echo $(gh issue create)",
 ];
 for (const [index, command] of writes.entries()) test(`literal gh publication fixture ${index}`, () => assert.equal(publicationGuard(command), "gh-publication"));
+
+test("commands allowed by main still pass even when option words resemble payload flags", () => {
+	for (const command of [
+		"gh run list -b main", "gh pr list && git commit -m wip", "gh pr view 1; git log -m",
+		"gh issue list | sort -t, -k1", "gh pr list --json title -t '{{.title}}'",
+		"gh api repos/o/r/pulls -t '{{.title}}'", "gh workflow run ci -f x=1",
+		"gh pr checkout 1 -b feat", "gh issue develop 1 -b main", "gh pr revert 1 -t title -b body", "gh pr revert 1 -b x -t y",
+		"gh api repos/o/r -XGET -fX=x", "gh api repos/o/r --method=get --input file",
+	]) assert.equal(publicationGuard(command), undefined, command);
+});
+
 const safe = [
 	"gh issue view 1", "gh issue close 1", "gh pr merge 1", "gh pr reopen 1", "gh issue edit 1 --add-label triaged", "gh api repos/o/r",
-	"gh api repos/o/r -XGET -fX=x", "gh api repos/o/r --method=get --input file", "gh --help", "env --help", "command -v gh",
+	"gh --help", "env --help", "command -v gh",
+	"gh issue list", "gh status", "gh pr status", "gh pr checks 1", "gh pr diff 1", "gh issue view 1 --jq .title",
+	"gh run view 1", "gh run watch 1", "gh run list", "gh api repos/o/r -X GET", "gh api repos/o/r --method=get -q .name",
+	"gh api repos/o/r -q= -X GET", "gh api repos/o/r -q=", "gh api repos/o/r --jq=",
+	"gh issue edit 1 --remove-label bug --add-assignee @me", "gh pr edit 1 --add-reviewer dev --remove-reviewer bot",
+	"gh pr update-branch 1", "gh pr merge 1 --squash --delete-branch", "gh pr review 1 --approve",
+	"gh api repos/o/r/pulls/1/merge -XPUT", "gh api repos/o/r/issues/1/labels/bug -XDELETE",
+	"gh api repos/o/r/pulls/1/merge -XPUT -t '{{.merged}}' && git commit -m wip",
+	"gh api repos/o/r/pulls/1/merge -XPUT -t='{{.merged}}' | sort -t, -k1",
+	"gh api repos/o/r/issues/1/labels -XDELETE",
 	"git commit -m 'Document node spawning gh issue comment'", "rg 'gh issue create' .", "env NOTE='gh issue comment' git status",
 	"if true; then echo 'gh issue create'; fi", "for word in gh issue create; do echo $word; done", "while read x; do printf '%s' $x; done", "if gh issue view 1; then :; fi",
 	"curl -sXGET https://api.github.com/repos/o/r", "curl -sH 'X-A: -d' https://api.github.com/repos/o/r", "curl -sd x https://example.invalid/api", "wget -qO out https://api.github.com/repos/o/r",

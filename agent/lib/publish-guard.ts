@@ -83,8 +83,9 @@ function ghCommand(words: Words): { args: Words; unknown?: boolean } {
 	}
 	return { args: words.slice(index) };
 }
+// Main's GitHub verdict is an upper bound: exemptions can only subtract it.
 const textFlag = (word: Word) => /^--(?:title|body|body-file|comment|subject)(?:=|$)/.test(word) || /^-[^-]*[tbFc]/.test(word);
-function apiWrite(args: Words): boolean {
+function mainApiWrite(args: Words): boolean {
 	let method: string | undefined, payload = false;
 	for (let index = 1; index < args.length; index++) {
 		const word = args[index];
@@ -95,16 +96,62 @@ function apiWrite(args: Words): boolean {
 	}
 	return method === undefined ? payload : method.toUpperCase() !== "GET";
 }
-function ghWrite(words: Words): boolean {
-	const { args, unknown } = ghCommand(words);
+function mainGhWrite({ args, unknown }: ReturnType<typeof ghCommand>): boolean {
 	if (unknown) return true;
 	const [family, verb] = args;
-	if (family === "api") return apiWrite(args);
+	if (family === "api") return mainApiWrite(args);
 	if (["release", "gist"].includes(family)) return ["create", "edit"].includes(verb);
 	if (family === "alias") return ["set", "import"].includes(verb);
 	if (!["issue", "pr"].includes(family)) return false;
 	if (["create", "new", "comment"].includes(verb)) return true;
 	return ["edit", "review", "close", "reopen", "merge"].includes(verb) && args.slice(2).some(textFlag);
+}
+
+// Check this invocation's words before parsing any option operands. In gh api,
+// -t is a response template, not a title, so it is not a payload flag here.
+const API_PAYLOAD_OPTION = /^(?:-[fFbm]|--(?:field|raw-field|input|body|body-file|comment|title|message|notes)(?:=|$))/;
+const graphqlEndpoint = /^(?:\/?graphql|https:\/\/[^/]+\/graphql)$/;
+interface ApiRequest { endpoint: string; method?: string; unknown: boolean }
+const API_VALUE = new Set(["--hostname", "--header", "-H", "--jq", "-q", "--template", "-t", "--cache", "--preview", "-p"]);
+const API_BOOLEAN = new Set(["--paginate", "--slurp", "--silent", "--include", "-i", "--verbose"]);
+function apiRequest(args: Words): ApiRequest {
+	const request: ApiRequest = { endpoint: "", unknown: false };
+	for (let i = 1; i < args.length; i++) {
+		const word = args[i];
+		const option = /^(--[^=]+)(?:=(.*))?$/s.exec(word);
+		const short = /^(-[XHqtp])(.+)?$/s.exec(word);
+		const flag = short?.[1] ?? option?.[1] ?? word;
+		const attached = short?.[2]?.replace(/^=/, "") ?? option?.[2];
+		const value = () => attached ?? args[++i] ?? "";
+		if (flag === "-X" || flag === "--method") {
+			if (request.method !== undefined) request.unknown = true;
+			request.method = value().toUpperCase();
+		} else if (API_VALUE.has(flag)) value();
+		else if (API_BOOLEAN.has(flag)) continue;
+		else if (word === "--") {
+			if (!request.endpoint && i + 2 === args.length) request.endpoint = args[i + 1];
+			else request.unknown = true;
+			break;
+		} else if (!word.startsWith("-") && !request.endpoint) request.endpoint = word;
+		else request.unknown = true;
+	}
+	return request;
+}
+function textFreeApi({ endpoint, method }: ApiRequest): boolean {
+	const path = endpoint.replace(/^https:\/\/[^/]+\//, "").replace(/^\//, "");
+	if (method === "PUT" && /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/merge$/.test(path)) return true;
+	if (/^repos\/[^/]+\/[^/]+\/issues\/\d+\/(?:labels|assignees)$/.test(path)) {
+		return method === "POST" || method === "PUT" || method === "DELETE";
+	}
+	return method === "DELETE" && /^repos\/[^/]+\/[^/]+\/issues\/\d+\/(?:labels|assignees)\/[^/?#]+$/.test(path);
+}
+function ghWrite(words: Words): boolean {
+	const invocation = ghCommand(words);
+	if (!mainGhWrite(invocation)) return false;
+	if (invocation.args[0] !== "api" || words.some(word => API_PAYLOAD_OPTION.test(word))) return true;
+	const request = apiRequest(invocation.args);
+	if (request.unknown || !request.endpoint || graphqlEndpoint.test(request.endpoint)) return true;
+	return request.method !== "GET" && !textFreeApi(request);
 }
 function githubUrl(value: Word): boolean {
 	try { return ["api.github.com", "uploads.github.com"].includes(new URL(value).hostname); }
@@ -162,7 +209,7 @@ function executablePublication(command: Executable): PublicationCode | undefined
 	if (name === "gh" && ghWrite(words)) return "gh-publication";
 	if (["curl", "wget"].includes(name) && httpWrite(words)) return "http-publication";
 }
-/** Literal top-level commands only: no interpreter/eval/script/xargs/substitution inspection. */
+/** Literal top-level commands only; does not interpret scripts or eval. */
 export function publicationGuard(command: string): PublicationCode | undefined {
 	for (const tokens of simpleCommands(command.replace(/\\\r?\n/g, ""), false, true)) {
 		const code = executablePublication(executable(tokens));
