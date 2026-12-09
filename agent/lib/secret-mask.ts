@@ -28,9 +28,8 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { shellGuard } from "./shell-invocations.ts";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { hasOpaqueRunner, heredocExpansions, shellCommands, shellProgram, shellSources } from "../extensions/cratis-cli-guard.ts";
-import type { Redirect, ShellCommand } from "../extensions/cratis-cli-guard.ts";
+import { dirname, join } from "node:path";
+import { dequoteShell, literalLocalCommand, withoutInertData } from "../extensions/cratis-cli-guard.ts";
 import { isGuardOff } from "./guards.ts";
 import { MAX_FINDINGS, resultNotice } from "./secret-mask-diagnostics.ts";
 import type { Finding } from "./secret-mask-diagnostics.ts";
@@ -78,234 +77,7 @@ export interface Rule { name: string; alternative: string }
 const rule = (name: string, alternative: string): Rule => ({ name, alternative });
 const RESOURCE = /(?:^|\s)(?:pods?|po|deploy|deployments?|sts|statefulsets?|ds|daemonsets?|cronjobs?|jobs?|secrets?|configmaps?|cm)(?=[\s/,]|$)/;
 const FILE = /(?:^|[\s/<>'"])(?:[^\s'";|]*\/)?(?:kubeconfig[^\s'";|]*|\.env(?:\.[^\s'";|]*)?|[^\s/'";|]*\.(?:pem|key|pfx|ppk)|id_[^\s'";|]*|\.netrc|\.npmrc|auth\.json|[^\s/'";|]*secrets[^\s/'";|]*\.(?:json|ya?ml))(?=[\s'";|)]|$)|(?:\.kube\/(?:config|\*)|\.aws\/credentials|\.docker\/config\.json)(?=[\s'";|)]|$)/i;
-const ENVIRONMENT = rule("environment", "Name the non-secret variable you need instead of dumping the environment.");
 const DUMPERS: [RegExp, Rule][] = [
-	[/^helm get (?:values|manifest|all)\b/, rule("helm-get", "Use `helm status RELEASE` or request a single non-secret field instead of values/manifests.")],
-	[/^gh (?:secret (?:list|get)\b|api\b.*\/actions\/secrets\b|auth token\b)/, rule("github-secrets", "Use `gh auth status` or request only non-secret repository metadata.")],
-	[/^vault (?:read|kv get|token lookup)\b/, rule("vault", "Use `vault kv metadata get PATH` for metadata, not secret values.")],
-	[/^pulumi\b.* --show-secrets\b/, rule("pulumi-secrets", "Omit `--show-secrets` so Pulumi keeps secret values encrypted.")],
-	[/^az keyvault secret (?:show|list)\b/, rule("azure-keyvault", "Request only a non-secret field with `--query id -o tsv` instead of dumping secrets.")],
-	[/^aws secretsmanager get-secret-value\b/, rule("aws-secretsmanager", "Use `aws secretsmanager describe-secret --secret-id ID` for metadata.")],
-	[/^aws ssm get-parameters?\b.* --with-decryption\b/, rule("aws-ssm", "Omit `--with-decryption` and request only parameter metadata.")],
-	[/^gcloud secrets versions access\b/, rule("gcloud-secrets", "Use `gcloud secrets versions describe VERSION --secret=NAME` for metadata.")],
-	[/^op (?:read|item get)\b/, rule("onepassword", "Use `op item list --fields id,title` for metadata instead of item contents.")],
-	[/^security find-(?:generic|internet)-password\b.* -w\b/, rule("keychain-password", "Omit `-w` and request only non-secret keychain metadata.")],
-];
-const CAPTURABLE = /^(?:op read|gh auth token|az keyvault secret (?:show|list)|vault (?:read|kv get|token lookup)|aws (?:secretsmanager get-secret-value|ssm get-parameters?)|gcloud secrets versions access|security find-(?:generic|internet)-password)\b/;
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const ENV_FILE = /\/proc\/(?:self|\d+|\*)\/environ\b/;
-const READERS = new Set(["cat", "less", "head", "tail", "bat", "more"]);
-
-function optionValues(args: string[], long: string, short?: string): string[] {
-	const values: string[] = [];
-	for (let i = 0; i < args.length && args[i] !== "--"; i++) {
-		const arg = args[i];
-		if (arg === long || arg === short) values.push(args[++i] ?? "");
-		else if (arg.startsWith(`${long}=`)) values.push(arg.slice(long.length + 1));
-		else if (short && arg.startsWith(short)) values.push(arg.slice(short.length).replace(/^=/, ""));
-	}
-	return values;
-}
-
-function kubectlRule(args: string[]): Rule | undefined {
-	const part = args.join(" ");
-	if (/\bconfig view\b/.test(part) && args.some(arg => /^--raw(?:=|$)/.test(arg))) return rule("kubectl-config-raw", "Omit `--raw` and request non-secret context names with `kubectl config get-contexts -o name`.");
-	const operation = /\b(get|describe)\b([\s\S]*)/.exec(part);
-	if (!operation || !RESOURCE.test(operation[2])) return;
-	const secret = operation[1] === "get" && /(?:^|\s)secrets?(?=[\s/,]|$)/.test(operation[2]);
-	const outputs = optionValues(args, "--output", "-o");
-	const full = outputs.some(output => /^(?:json|yaml)$/.test(output));
-	const secretDump = secret && (outputs.some(output => output !== "name" && output !== "custom-columns=NAME:.metadata.name")
-		|| args.some(a => /^--template(?:=|$)/.test(a)));
-	const envProjection = outputs.some(output => /^jsonpath/.test(output)) && /\.\.?env\b/.test(part);
-	if (secretDump || envProjection || operation[1] === "describe" || (!secret && full)) return rule("kubectl-credentials",
-		"Use `-o name` or `-o custom-columns=NAME:.metadata.name` for Secret metadata; for non-secret resources project only the field you need.");
-}
-
-function grepCount(args: string[]): boolean {
-	return args.length === 2 && ["-c", "--count"].includes(args[0]) && !args[1].startsWith("-");
-}
-function envCount(commands: ShellCommand[], index: number): boolean {
-	const source = commands[index], filter = source.pipe ? commands[index + 1] : undefined;
-	if (!filter || source.redirects.length || filter.redirects.length || filter.dynamic.size) return false;
-	const [name, ...args] = filter.words;
-	// Line-based name filters can print continuation lines from multiline values.
-	return (name === "grep" && grepCount(args)) || (name === "wc" && args.length === 1 && args[0] === "-l");
-}
-
-function environmentRule(name: string, args: string[], call: ShellCommand, projection: boolean): Rule | undefined {
-	if (name === "env" || name === "printenv") {
-		if (args.some(a => a === "--help" || a === "--version")) return;
-		if (projection) return;
-		const names = args.filter(a => !["--", "-0", "--null"].includes(a));
-		if (name === "printenv" && names.length && names.every(a => ENV_NAME.test(a))) {
-			const discarded = call.redirects.length === 1 && /^(?:1)?>>?$/.test(call.redirects[0].operator) && call.redirects[0].target === "/dev/null";
-			if (discarded || names.every(a => !isSecretKey(a))) return;
-		}
-		return ENVIRONMENT;
-	}
-	if ((name === "set" && !args.length) || (name === "export" && args.includes("-p"))
-		|| (name === "declare" && args.length === 1 && /^-[A-Za-z]*[xp]/.test(args[0]))) return ENVIRONMENT;
-	if ((READERS.has(name) || name === "grep") && args.some(a => ENV_FILE.test(a))) return ENVIRONMENT;
-	if (call.redirects.some(r => r.operator.endsWith("<") && ENV_FILE.test(r.target))) return ENVIRONMENT;
-}
-
-function credentialFileRule(name: string, args: string[], redirects: Redirect[]): Rule | undefined {
-	const recursive = name === "grep" && args.some(a => /^(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)$/.test(a));
-	if (recursive) {
-		const pattern = args.find(a => !a.startsWith("-") || a.startsWith("--regexp="))?.replace(/^--regexp=/, "") ?? "";
-		if (/^(?:export\s+)?[A-Z_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|PWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|CONNECTION_?STRING)[A-Z_]*=/.test(pattern)) {
-			return rule("credential-search", "Search for a specific non-secret key instead of recursively printing credential assignments.");
-		}
-	}
-	const readsFiles = READERS.has(name) || recursive;
-	const base64Decode = name === "base64" && args.some(a => ["-d", "-D", "--decode"].includes(a));
-	const credentialInput = redirects.some(r => /^(?:[0-9]+)?<>?$/.test(r.operator) && FILE.test(r.target));
-	if ((readsFiles && args.some(a => FILE.test(a))) || ((readsFiles || base64Decode) && credentialInput)) {
-		return rule("credential-file", "Request a non-secret field or file metadata (`ls -l PATH`); do not print credential files.");
-	}
-}
-
-function dockerFieldOnly(format: string): boolean {
-	const field = /^\{\{-?\s*((?:\.[A-Za-z]\w*)+)\s*-?\}\}$/.exec(format)?.[1];
-	return !!field && !/\.(?:Env(?:\.|$)|(?:Container)?Config$)/.test(field);
-}
-
-function dockerRule(args: string[]): Rule | undefined {
-	if (args[0] === "inspect") {
-		const formats = optionValues(args.slice(1), "--format", "-f");
-		if (!formats.length || formats.some(f => !dockerFieldOnly(f))) {
-			return rule("docker-inspect", "Use `docker inspect --format '{{.Config.Image}}'` for a non-secret field.");
-		}
-	}
-	if (args[0] === "compose" && args.includes("config") && !["--services", "--images"].includes(args.at(-1) ?? "")) {
-		return rule("docker-compose-config", "Use `docker compose config --services` or `--images` for a non-secret projection.");
-	}
-}
-
-function countOnlyQuery(name: string, args: string[]): boolean {
-	if (name !== "az" || args.slice(0, 3).join(" ") !== "keyvault secret list") return false;
-	const query = optionValues(args, "--query");
-	return query.length === 1 && query[0] === "length(@)";
-}
-
-function dumperRule(name: string, args: string[]): Rule | undefined {
-	const part = [name, ...args].join(" ");
-	if (countOnlyQuery(name, args)) return;
-	return DUMPERS.find(([pattern]) => pattern.test(part))?.[1];
-}
-
-function directRule(name: string, args: string[], call: ShellCommand, projected: boolean): Rule | undefined {
-	return environmentRule(name, args, call, projected)
-		?? (name === "kubectl" ? kubectlRule(args) : undefined)
-		?? (name === "docker" ? dockerRule(args) : undefined)
-		?? credentialFileRule(name, args, call.redirects)
-		?? dumperRule(name, args);
-}
-
-const CURL_SWITCH = /^(?:-[fsSL]+|--(?:silent|show-error|fail|fail-with-body|location|compressed|globoff|head))$/;
-const HTTP_OPTION = /^(?:-[XmdoAub]|--(?:request|data(?:-raw|-binary|-urlencode)?|json|output|user-agent|user|cookie|connect-timeout|max-time|url))$/;
-const WGET_SWITCH = /^(?:-q|--quiet)$/;
-
-/** Allow only actual header operands, never when tracing or an unknown option is present. */
-function headers(words: string[], program: number): Set<number> {
-	const name = basename(words[program] ?? ""), result = new Set<number>();
-	if (name !== "curl" && name !== "wget") return result;
-	for (let i = program + 1; i < words.length; i++) {
-		const arg = words[i];
-		if (arg === "--") break;
-		if (arg === "--header" || (name === "curl" && arg === "-H")) result.add(++i);
-		else if (arg.startsWith("--header=") || (name === "curl" && /^-H./.test(arg))) result.add(i);
-		else if (name === "curl" && HTTP_OPTION.test(arg)) i++;
-		else if (arg.startsWith("-") && !(name === "curl" ? CURL_SWITCH : WGET_SWITCH).test(arg)) return new Set();
-	}
-	return result;
-}
-
-function captureVariable(call: ShellCommand, word: number): string | undefined {
-	// Only a standalone whole-value assignment can start the capture workflow.
-	if (!call.words.every((_, i) => call.assignments.has(i))) return;
-	if (call.substitutions.filter(sub => sub.word === word).length !== 1) return;
-	const name = /^([A-Za-z_]\w*)=(?:\$\(\)|``)$/.exec(call.words[word] ?? "")?.[1];
-	// Shell-defined variables can execute code or influence child processes when assigned.
-	return name && !/^(?:BASH.*|SHELLOPTS|ENV|PATH|IFS|PROMPT_COMMAND|PS[0-4]|GLOBIGNORE)$/.test(name) ? name : undefined;
-}
-
-function capturable(name: string, args: string[]): boolean {
-	if (name === "printenv") return args.some(arg => ENV_NAME.test(arg) && isSecretKey(arg));
-	return CAPTURABLE.test([name, ...args].join(" "));
-}
-
-function cleanCommand(call: ShellCommand): boolean {
-	return !call.pipe && !call.documents.length && !call.redirects.length;
-}
-
-function literalAcquisition(commands: ShellCommand[]): Rule | undefined {
-	if (commands.length !== 1) return;
-	const call = commands[0], [program, ...args] = call.words;
-	const name = basename(program ?? "");
-	if (cleanCommand(call) && !call.dynamic.size && capturable(name, args)) return directRule(name, args, call, false);
-}
-
-function headerUsesOnly(call: ShellCommand, captures: Map<string, Rule>, headerWords: Set<number>): boolean {
-	if (!headerWords.size || call.substitutions.length || !cleanCommand(call)) return false;
-	const names = new RegExp(`\\b(?:${[...captures.keys()].join("|")})\\b`);
-	let used = false;
-	for (const [i, word] of call.words.entries()) {
-		let literal = word;
-		if (headerWords.has(i)) {
-			const expansions = call.headerExpansions.filter(e => e.word === i && captures.has(e.text.replace(/[$\{\}]/g, "")));
-			for (const { offset, text } of expansions.reverse()) literal = literal.slice(0, offset) + literal.slice(offset + text.length);
-			used ||= expansions.length > 0;
-		}
-		// An unrecognized expansion could supply another argument or option after evaluation.
-		if (names.test(literal) || (call.dynamic.has(i) && /[$`*?\[]/.test(literal))) return false;
-	}
-	return used;
-}
-
-function expandedRule(call: ShellCommand, depth: number, captures: Map<string, Rule>, allowedHeaders?: Set<number>): Rule | undefined {
-	for (const doc of call.documents) {
-		const matched = shellCommandRule(heredocExpansions(doc), depth + 1);
-		if (matched) return matched;
-	}
-	for (const sub of call.substitutions) {
-		const variable = allowedHeaders && captureVariable(call, sub.word);
-		const isHeader = sub.doubleQuoted && allowedHeaders?.has(sub.word);
-		const acquisition = variable || isHeader ? literalAcquisition(sub.commands) : undefined;
-		if (acquisition) {
-			if (variable) captures.set(variable, acquisition);
-			continue;
-		}
-		const matched = shellCommandRule(sub.commands, depth + 1);
-		if (matched) return matched;
-	}
-}
-
-function shellCommandRule(commands: ShellCommand[], depth: number, localRoot = false): Rule | undefined {
-	if (depth > 8) return;
-	const files = new Map<string, string>(), captures = new Map<string, Rule>();
-	for (const [index, call] of commands.entries()) {
-		const program = shellProgram(call.words), [prog, ...args] = call.words.slice(program);
-		const name = basename(prog ?? ""), headerWords = program === 0 ? headers(call.words, program) : new Set<number>();
-		// A local standalone capture only starts a literal workflow. Once live, no
-		// other command may inspect shell state, export the name, or run arbitrary code.
-		if (captures.size && !headerUsesOnly(call, captures, headerWords)) return captures.values().next().value;
-		const projected = (name === "env" || name === "printenv") && envCount(commands, index);
-		const allowCapture = localRoot && index === 0 && cleanCommand(call);
-		const matched = directRule(name, args, call, projected)
-			?? expandedRule(call, depth, captures, allowCapture ? headerWords : undefined);
-		if (matched) return matched;
-		for (const source of shellSources(commands, index, files)) {
-			const sourced = shellCommandRule(shellCommands(source), depth + 1);
-			if (sourced) return sourced;
-		}
-	}
-}
-
-// The pre-narrowing rules remain the fallback for opaque execution. In addition to
-// the original matches, fail closed on a bare env word regardless of the runner's options.
-const LEGACY_DUMPERS: [RegExp, Rule][] = [
 	[/\bhelm\s+get\s+(?:values|manifest|all)\b/, rule("helm-get", "Use `helm status RELEASE` or request a single non-secret field instead of values/manifests.")],
 	[/\bdocker\s+compose\b[^;\n|&]*\bconfig\b/, rule("docker-compose-config", "Use `docker compose config --services` or `--images` for a non-secret projection.")],
 	[/\bprintenv\b|^\s*[('"\s]*(?:env|set)[)'"\s]*$|\b(?:bash|sh)\s+-c\s+["']?env["']?(?:\s*$|\s*\))|\b(?:kubectl|docker)\s+exec\b[^;\n|&]*\senv(?:\s*$|\s*[)' "])|\bexport\s+-p\b/, rule("environment", "Name the non-secret variable you need instead of dumping the environment.")],
@@ -329,7 +101,7 @@ function recursiveAssignmentPattern(command: string): boolean {
 }
 
 /** Deliberately do not treat a pipe to jq/grep as proof that a credential dump is safe. */
-function legacyCommandRule(command: string): Rule | undefined {
+function mainCommandRule(command: string): Rule | undefined {
 	for (const part of command.split(/[;\n|&]/)) {
 		if (/\bgit\b[^;\n|&]*\bgrep\b/.test(part)) continue;
 		const kubectl = /\bkubectl\b([\s\S]*)/.exec(part)?.[1];
@@ -363,18 +135,90 @@ function legacyCommandRule(command: string): Rule | undefined {
 		}
 		// These projections contain no variable values. Other compose config forms still dump credentials.
 		if (/\bdocker\s+compose\b.*\bconfig\s+--(?:services|images)\s*$/.test(part)) continue;
-		for (const [pattern, matched] of LEGACY_DUMPERS) if (pattern.test(part)) return matched;
+		for (const [pattern, matched] of DUMPERS) if (pattern.test(part)) return matched;
 	}
 	return undefined;
 }
 
-const OPAQUE_ENV = /(?:^|[\s'"`(;|&=/])env(?=$|[\s'"`);|&<>])/;
+const ENVIRONMENT = rule("environment", "Name the non-secret variable you need instead of dumping the environment.");
+const DOCKER_INSPECT = rule("docker-inspect", "Use `docker inspect --format '{{.Config.Image}}'` for a non-secret field.");
+
+// Keep the already-guarded env/inspect forms without interpreting runner arguments.
+const BARE_ENV = /(?:^|[\s('"`/=])env[ \t]*(?:-0[ \t]*)?(?=$|[\n;|&<>\)'"`])/;
+const INSPECT = /\bdocker\b[^;\n|&]*\binspect\b/;
+function baselineRule(command: string): Rule | undefined {
+	const dequoted = dequoteShell(command);
+	const raw = mainCommandRule(command), joined = mainCommandRule(dequoted);
+	return raw ?? joined ?? (BARE_ENV.test(dequoted) ? ENVIRONMENT : undefined) ?? (INSPECT.test(dequoted) ? DOCKER_INSPECT : undefined);
+}
+
+const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const SECRET_NAME = /TOKEN|KEY|SECRET|PASSWORD|PAT|CREDENTIAL/i;
+function namedPrintenv(words: string[], output: string | undefined): boolean {
+	const [name, ...names] = words;
+	return name === "printenv" && names.length > 0 && (!output || output === "/dev/null")
+		&& names.every(word => ENV_NAME.test(word) && !SECRET_NAME.test(word) && !isSecretKey(word));
+}
+
+function countPipe(input: string): boolean {
+	const pipe = /^(?:env|printenv)[ \t]*\|[ \t]*([^\n]+)$/.exec(input.trim());
+	if (!pipe) return false;
+	const filter = literalLocalCommand(pipe[1]);
+	if (!filter || filter.output) return false;
+	const [command, option, pattern, ...rest] = filter.words.map(word => word.text);
+	if (command === "wc") return option === "-l" && pattern === undefined;
+	return command === "grep" && (option === "-c" || option === "--count") && pattern !== undefined && !pattern.startsWith("-") && !rest.length;
+}
+
+function azCount([az, keyvault, secret, list, ...options]: string[]): boolean {
+	if (`${az} ${keyvault} ${secret} ${list}` !== "az keyvault secret list") return false;
+	let query = false;
+	const seen = new Set<string>();
+	for (let i = 0; i < options.length; i++) {
+		const [flag, attached] = options[i].split(/=(.*)/s, 2);
+		const value = attached ?? options[++i];
+		const key = flag === "-o" ? "--output" : flag;
+		if (seen.has(key)) return false;
+		seen.add(key);
+		if (key === "--query" && value === "length(@)") query = true;
+		else if (key === "--vault-name" && /^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(value ?? "")) continue;
+		else if (key === "--output" && /^(?:tsv|json|table|yaml)$/.test(value ?? "")) continue;
+		else return false;
+	}
+	return query;
+}
+
+const INSPECT_FIELD = /^\{\{-?\s*((?:\.[a-zA-Z]\w*)+)\s*-?\}\}$/;
+function fieldInspect([docker, inspect, ...args]: string[]): boolean {
+	if (docker !== "docker" || inspect !== "inspect") return false;
+	let target = false, format = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--format" || arg === "-f" || arg.startsWith("--format=")) {
+			const field = INSPECT_FIELD.exec(arg.startsWith("--format=") ? arg.slice(9) : args[++i] ?? "")?.[1];
+			if (format || !field || /\.(?:Env(?:\.|$)|(?:Container)?Config$)/.test(field)) return false;
+			format = true;
+		} else if (/^[a-zA-Z0-9][a-zA-Z0-9_./:-]*$/.test(arg)) target = true;
+		else return false;
+	}
+	return target && format;
+}
+
+function allowsLiteral(command: string): boolean {
+	if (countPipe(command)) return true;
+	const parsed = literalLocalCommand(command);
+	if (!parsed) return false;
+	const words = parsed.words.map(word => word.text);
+	if (namedPrintenv(words, parsed.output)) return true;
+	return !parsed.output && (azCount(words) || fieldInspect(words));
+}
 
 export function commandRule(command: string): Rule | undefined {
-	const commands = shellCommands(command);
-	if (!hasOpaqueRunner(commands)) return shellCommandRule(commands, 0, true);
-	const text = command.replace(/\\\n/g, "");
-	return legacyCommandRule(command) ?? legacyCommandRule(text) ?? (OPAQUE_ENV.test(text) ? ENVIRONMENT : shellCommandRule(commands, 0));
+	const baseline = baselineRule(command);
+	if (!baseline) return;
+	const withoutData = withoutInertData(command);
+	if (withoutData !== undefined && !baselineRule(withoutData)) return;
+	if (!allowsLiteral(command)) return baseline;
 }
 
 export function blockReason(matched: Rule): string {
