@@ -353,7 +353,10 @@ test("layering: with the Cratis switch set, a covered chronicle command runs unp
 			const a = loadedApp(repo, true, "No");
 			assert.equal(await a.call("cratis chronicle replay x"), undefined);
 			assert.equal(a.selections.length, 0);
-			assert.match((await a.call("cratis chronicle replay x --server chronicle://prod-db:35000")).reason, /denied on production/);
+			const denied = await a.call("cratis chronicle replay x --server chronicle://prod-db:35000");
+			assert.equal(denied?.block, true);
+			assert.match(denied.reason, /CRATIS_HOOKS_ALLOW_STORE_MUTATIONS does not cover production/);
+			assert.match(denied.reason, /no production approval path/i);
 		});
 	} finally { delete process.env.CRATIS_HOOKS_ALLOW_STORE_MUTATIONS; repo.cleanup(); }
 });
@@ -443,12 +446,13 @@ describe("guards.test.ts harness cases", () => {
 		assert.equal(app.notices.length, 0);
 	});
 
-	test("cratis on still blocks without UI", async () => {
+	test("cratis on still blocks without UI and names the interactive approval path", async () => {
 		const app = fake(false);
 		cratisExtension(app.pi);
 		const result = await app.fire("tool_call", bash("cratis chronicle replay observer"));
 		assert.equal(result?.block, true);
 		assert.match(result.reason, /state-changing or unrecognised cratis command\(s\) blocked without a UI/);
+		assert.match(result.reason, /'Yes, run it' in the cratis confirmation prompt/);
 		assert.equal(app.selections.length, 0);
 	});
 
@@ -484,6 +488,7 @@ describe("guards.test.ts harness cases", () => {
 					const result = await app.fire("tool_call", bash(command));
 					assert.equal(result?.block, true, command);
 					assert.match(result.reason, /denied on production \(\/guards off cratis does not cover production\)/);
+					assert.match(result.reason, /no production approval path/i);
 				}
 				assert.equal(app.selections.length, 0);
 				assert.equal(app.notices.length, 0);
@@ -579,6 +584,7 @@ describe("guards.test.ts harness cases", () => {
 				const result = await app.fire("tool_call", bash(command));
 				assert.equal(result?.block, true, command);
 				assert.match(result.reason, /denied on production \(read-only list: diagnose, auth status,[^)]*\); ask L0\. Matched rule: the command names a production target\./);
+				assert.match(result.reason, /no production approval path/i);
 			}
 			context = "Context: production\nServer: chronicle://cluster:35000\n";
 			assert.match((await app.fire("tool_call", bash("cratis chronicle observers replay x")))?.reason, /active cratis context is a production context/);
