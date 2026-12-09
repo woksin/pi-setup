@@ -86,7 +86,7 @@ function ghCommand(words: Words): { args: Words; unknown?: boolean } {
 }
 const textFlag = (word: Word) => /^--(?:title|body|body-file|comment|subject)(?:=|$)/.test(word);
 const textShortFlag = (word: Word) => /^-[^-]*[tbFc]/.test(word);
-const TEXT_SHORT_VERBS = new Set(["edit", "review", "close", "reopen", "merge"]);
+const TEXT_SHORT_VERBS = new Set(["edit", "review", "close", "reopen", "merge", "revert"]);
 const notesFlag = (word: Word) => /^--(?:notes(?:-.*)?|generate-notes)(?:=|$)/.test(word);
 const graphqlEndpoint = /^(?:\/?graphql|https:\/\/[^/]+\/graphql)$/;
 interface ApiRequest { endpoint: string; method?: string; fields: string[]; input: boolean; unknown: boolean }

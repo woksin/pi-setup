@@ -98,18 +98,18 @@ export interface Redirect { operator: string; target: string }
 export interface ShellCommand {
 	words: string[];
 	redirects: Redirect[];
-	substitutions: { word: number; commands: ShellCommand[] }[];
+	substitutions: { word: number; commands: ShellCommand[]; doubleQuoted: boolean }[];
 	dynamic: Set<number>;
 	assignments: Set<number>;
-	parameters: { word: number; name: string }[];
+	headerExpansions: { word: number; offset: number; text: string }[];
 	documents: HereDocument[];
 	pipe: boolean;
 }
 
 const newCommand = (): ShellCommand => ({
-	words: [], redirects: [], substitutions: [], dynamic: new Set(), assignments: new Set(), parameters: [], documents: [], pipe: false,
+	words: [], redirects: [], substitutions: [], dynamic: new Set(), assignments: new Set(), headerExpansions: [], documents: [], pipe: false,
 });
-const PARAMETER = /\$(?:\{[!#]?([A-Za-z_]\w*)|([A-Za-z_]\w*))/y;
+const PLAIN_PARAMETER = /\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)/y;
 const REDIRECT = /(?:[0-9]+|&)?(?:<<<|<<-?|<>|<&|>>|>\||>&|>|<)/y;
 
 /** The words, literal redirects and substitutions of simple shell commands; heredoc text is not tokenized as code. */
@@ -176,14 +176,16 @@ function shellList(input: string, start: number, depth: number, stop?: string): 
 		} else if (quote !== "'" && !/^(?:[0-9]+)?<<-?$/.test(redirect) && depth < 8 &&
 			(c === "`" || (c === "$" && next === "(" && input[i + 2] !== "("))) {
 			const sub = shellList(input, i + (c === "`" ? 1 : 2), depth + 1, c === "`" ? "`" : ")");
-			command.substitutions.push({ word: redirect ? -1 : command.words.length, commands: sub.commands });
+			command.substitutions.push({ word: redirect ? -1 : command.words.length, commands: sub.commands, doubleQuoted: quote === '"' });
 			word += c === "`" ? "``" : "$()";
 			inWord = dynamic = true;
 			i = sub.end + 1;
 		} else if (c === "$" && quote !== "'" && !/^(?:[0-9]+)?<<-?$/.test(redirect)) {
-			PARAMETER.lastIndex = i;
-			const parameter = PARAMETER.exec(input);
-			if (parameter) command.parameters.push({ word: redirect ? -1 : command.words.length, name: parameter[0].startsWith("${!") ? "*" : parameter[1] ?? parameter[2] });
+			if (quote === '"' && !redirect && input[i - 1] !== '$') {
+				PLAIN_PARAMETER.lastIndex = i;
+				const text = PLAIN_PARAMETER.exec(input)?.[0];
+				if (text) command.headerExpansions.push({ word: command.words.length, offset: word.length, text });
+			}
 			dynamic = inWord = true;
 			word += c;
 			i++;
@@ -234,36 +236,6 @@ const WRAPPER_VALUES: Record<string, RegExp> = {
 	timeout: /^(?:-[ks]|--(?:kill-after|signal))$/,
 };
 
-const DOCKER_GLOBAL = /^(?:-[Hl]|--(?:host|context|config|log-level|tlscacert|tlscert|tlskey))$/;
-const DOCKER_EXEC = /^(?:-[euw]|--(?:detach-keys|env|env-file|user|workdir))$/;
-const DOCKER_RUN = /^(?:-[acehmpluvw]|--(?:add-host|attach|cap-add|cap-drop|cgroup-parent|cidfile|cpus|device|dns|entrypoint|env|env-file|expose|group-add|hostname|label|label-file|log-driver|log-opt|memory|mount|name|network|platform|publish|pull|restart|runtime|security-opt|shm-size|tmpfs|ulimit|user|volume|volumes-from|workdir))$/;
-const KUBECTL_OPTIONS = /^(?:-[cnsv]|--(?:as|as-group|as-uid|cache-dir|certificate-authority|client-certificate|client-key|cluster|container|context|kubeconfig|namespace|password|pod-running-timeout|profile|profile-output|request-timeout|server|tls-server-name|token|user|username|v|vmodule))$/;
-const SSH_OPTIONS = /^(?:-[BbCcDEeFIiJLlmOopQRSWw])$/;
-
-function afterOptions(words: string[], start: number, values: RegExp): number {
-	let i = start;
-	while (words[i]?.startsWith("-") && words[i] !== "-") {
-		const flag = words[i++];
-		if (flag === "--") break;
-		if (values.test(flag) || (/^-[it]+[a-z]$/.test(flag) && values.test(`-${flag.at(-1)}`))) i++;
-	}
-	return i;
-}
-
-function containerProgram(words: string[], start: number, tool: string): number | undefined {
-	const kubectl = tool === "kubectl", options = kubectl ? KUBECTL_OPTIONS : DOCKER_GLOBAL;
-	let verb = afterOptions(words, start + 1, options);
-	if (!kubectl && words[verb] === "container") verb++;
-	const operation = words[verb];
-	if (operation !== "exec" && (kubectl || operation !== "run")) return;
-	const flags = kubectl ? KUBECTL_OPTIONS : operation === "run" ? DOCKER_RUN : DOCKER_EXEC;
-	const target = afterOptions(words, verb + 1, flags);
-	if (!words[target]) return;
-	// kubectl accepts flags after the pod name, with -- marking the remote command.
-	const next = kubectl ? afterOptions(words, target + 1, flags) : target + (words[target + 1] === "--" ? 2 : 1);
-	if (words[next]) return next;
-}
-
 /** The command actually invoked after literal assignments and supported wrappers. */
 export function shellProgram(words: string[]): number {
 	let k = 0;
@@ -271,10 +243,6 @@ export function shellProgram(words: string[]): number {
 		const word = words[k], head = basename(word);
 		if (shellAssignment(word) || CONTROL_WORDS.has(word)) { k++; continue; }
 		if (head === "rtk" && words[k + 1] === "proxy") { k += 2; continue; }
-		if (head === "docker" || head === "kubectl") {
-			const remote = containerProgram(words, k, head);
-			if (remote !== undefined) { k = remote; continue; }
-		}
 		if (!WRAPPERS.has(head)) break;
 		let next = k + 1;
 		while (words[next]?.startsWith("-")) {
@@ -322,7 +290,7 @@ function classify(args: string[], extraReadOnly: ReadonlySet<string>): { path: s
 
 export function heredocExpansions(doc: HereDocument): ShellCommand[] {
 	if (doc.quoted) return [];
-	const expansion = newCommand(), commands = [expansion];
+	const commands: ShellCommand[] = [];
 	for (let i = 0; i < doc.body.length; i++) {
 		const c = doc.body[i];
 		if (c === "\\") i++;
@@ -330,10 +298,6 @@ export function heredocExpansions(doc: HereDocument): ShellCommand[] {
 			const sub = shellList(doc.body, i + (c === "`" ? 1 : 2), 1, c === "`" ? "`" : ")");
 			commands.push(...sub.commands);
 			i = sub.end;
-		} else if (c === "$") {
-			PARAMETER.lastIndex = i;
-			const parameter = PARAMETER.exec(doc.body);
-			if (parameter) expansion.parameters.push({ word: -1, name: parameter[0].startsWith("${!") ? "*" : parameter[1] ?? parameter[2] });
 		}
 	}
 	return commands;
@@ -347,13 +311,17 @@ function pipedDocuments(command: ShellCommand | undefined): HereDocument[] {
 }
 
 const documentPath = (path: string) => path.replace(/^\.\//, "");
-function stdinSource(commands: ShellCommand[], index: number, files: Map<string, string>): string | undefined {
+function stdinSources(commands: ShellCommand[], index: number, files: Map<string, string>): string[] {
 	const command = commands[index], previous = commands[index - 1];
-	const input = command.redirects.findLast(r => /^(?:0)?<(?:<<)?$/.test(r.operator));
-	if (input) return input.operator.endsWith("<<<") ? input.target : files.get(documentPath(input.target));
-	return command.documents.at(-1)?.body ?? (previous?.pipe ? pipedDocuments(previous).at(-1)?.body : undefined);
+	const sources = command.documents.map(doc => doc.body);
+	for (const { operator, target } of command.redirects) {
+		if (/^0?<<<$/.test(operator)) sources.push(target);
+		if (/^0?<>?$/.test(operator)) sources.push(files.get(documentPath(target)) ?? "");
+	}
+	// Scan every candidate when input redirections compete, not a guessed winner.
+	if (previous?.pipe) sources.push(...pipedDocuments(previous).map(doc => doc.body));
+	return sources.filter(Boolean);
 }
-
 function shellFile(args: string[]): string | undefined {
 	let i = 1;
 	for (; /^[+-]./.test(args[i] ?? ""); i++) {
@@ -382,26 +350,19 @@ function pythonShellSource(script: string | undefined): string | undefined {
 	return calls.length ? calls.map(call => call[2]).join("\n") : undefined;
 }
 
-function sshSource(cmd: string[], stdin: () => string | undefined): string | undefined {
-	const remote = cmd.slice(afterOptions(cmd, 1, SSH_OPTIONS) + 1);
-	if (!remote.length) return stdin();
-	const text = remote.join(" "), list = shellCommands(text);
-	const argv = list.length === 1 ? programWords(list[0]) : [];
-	const shellOnStdin = SHELLS.has(basename(argv[0] ?? "")) && shellScriptIndex(argv) < 0 && !shellFile(argv);
-	return shellOnStdin ? stdin() : text;
-}
-
 function xargsReplacement(wrappers: string[], operand: string): boolean {
 	if (basename(wrappers[0] ?? "") !== "xargs") return false;
 	return wrappers.some((word, i) => word === `-I${operand}` || word === `--replace=${operand}`
 		|| (["-I", "--replace"].includes(word) && wrappers[i + 1] === operand));
 }
 
-function commandString(command: ShellCommand, start: number, script: string | undefined, operand: number, stdin: () => string | undefined): string | undefined {
+const sourcesOf = (source: string | undefined) => source ? [source] : [];
+
+function commandString(command: ShellCommand, start: number, script: string | undefined, operand: number, stdin: () => string[]): string[] {
 	if (script && xargsReplacement(command.words.slice(0, start), script)) return stdin();
-	if (script !== "$()" && script !== "``") return script;
+	if (script !== "$()" && script !== "``") return sourcesOf(script);
 	const sub = command.substitutions.find(s => s.word === start + operand);
-	return sub?.commands.length === 1 ? pipedDocuments(sub.commands[0]).at(-1)?.body : undefined;
+	return sub?.commands.length === 1 ? pipedDocuments(sub.commands[0]).map(doc => doc.body) : [];
 }
 
 function rememberDocument(command: ShellCommand, args: string[], files: Map<string, string>): void {
@@ -413,25 +374,58 @@ function rememberDocument(command: ShellCommand, args: string[], files: Map<stri
 }
 
 /** Text passed as shell source, or written literally and subsequently invoked as a script. */
-export function shellSource(commands: ShellCommand[], index: number, files: Map<string, string>): string | undefined {
+export function shellSources(commands: ShellCommand[], index: number, files: Map<string, string>): string[] {
 	const command = commands[index], start = shellProgram(command.words), cmd = command.words.slice(start), head = basename(cmd[0] ?? "");
-	const stdin = () => stdinSource(commands, index, files);
-	if (head === "ssh") return sshSource(cmd, stdin);
+	const stdin = () => stdinSources(commands, index, files);
 	if (head === "git" && gitRunsShell(cmd)) return stdin();
 	if (/^python(?:\d+(?:\.\d+)?)?$/.test(head)) {
 		const mode = cmd.findIndex((arg, i) => i > 0 && ["-", "-c"].includes(arg));
-		return pythonShellSource(cmd[mode] === "-c" ? cmd[mode + 1] : mode >= 0 || cmd.length === 1 ? stdin() : undefined);
+		const code = cmd[mode] === "-c" ? sourcesOf(cmd[mode + 1]) : mode >= 0 || cmd.length === 1 ? stdin() : [];
+		return code.flatMap(source => sourcesOf(pythonShellSource(source)));
 	}
 	const c = shellScriptIndex(cmd);
 	if (c >= 0) return commandString(command, start, cmd[c], c, stdin);
 	if (head === "eval") return commandString(command, start, cmd.slice(1).join(" "), 1, stdin);
 	if (SHELLS.has(head)) {
 		const file = shellFile(cmd);
-		return file ? files.get(documentPath(file)) : stdin();
+		return file ? sourcesOf(files.get(documentPath(file))) : stdin();
 	}
-	if ([".", "source"].includes(head)) return files.get(documentPath(cmd[1] ?? ""));
+	if ([".", "source"].includes(head)) return sourcesOf(files.get(documentPath(cmd[1] ?? "")));
 	rememberDocument(command, cmd, files);
-	return files.get(documentPath(cmd[0] ?? ""));
+	return sourcesOf(files.get(documentPath(cmd[0] ?? "")));
+}
+
+const REMOTE_TOOLS = new Set(["ssh", "rsh", "mosh", "srun"]);
+const CONTAINER_TOOLS = new Set(["docker", "docker-compose", "podman", "podman-compose", "nerdctl", "ctr", "incus", "lxc"]);
+
+function opaqueRunner(command: ShellCommand): boolean {
+	const [program, ...args] = programWords(command), name = basename(program ?? "");
+	return REMOTE_TOOLS.has(name)
+		|| (CONTAINER_TOOLS.has(name) && args.some(word => word === "run" || word === "exec"))
+		|| ((name === "kubectl" || name === "oc") && args.includes("exec"));
+}
+
+/** Remote options and payloads are opaque. Use the full input even for a runner in a shell source. */
+export function hasOpaqueRunner(commands: ShellCommand[], depth = 0): boolean {
+	if (depth > 8) return false;
+	const files = new Map<string, string>();
+	for (const [index, command] of commands.entries()) {
+		if (opaqueRunner(command) || command.substitutions.some(sub => hasOpaqueRunner(sub.commands, depth + 1))) return true;
+		if (command.documents.some(doc => hasOpaqueRunner(heredocExpansions(doc), depth + 1))) return true;
+		if (shellSources(commands, index, files).some(source => hasOpaqueRunner(shellCommands(source), depth + 1))) return true;
+	}
+	return false;
+}
+
+function classifyOpaqueText(text: string, extra: ReadonlySet<string>): CratisInvocation[] {
+	// Keep the same path checks as local commands without assuming which words a runner executes.
+	const words = text.replace(/\\\n/g, "").match(/[^\s'"`()<>;|&]+/g) ?? [];
+	const starts = words.flatMap((word, i) => basename(word) === "cratis" ? [i] : []);
+	return starts.flatMap((start, i) => {
+		const args = words.slice(start + 1, starts[i + 1]).filter(arg => !HELP_FLAGS.has(arg));
+		const verdict = classify(args, extra);
+		return verdict ? [{ text, ...verdict }] : [];
+	});
 }
 
 function classifyShellList(commands: ShellCommand[], depth: number, extra: ReadonlySet<string>, found: CratisInvocation[]): void {
@@ -441,8 +435,7 @@ function classifyShellList(commands: ShellCommand[], depth: number, extra: Reado
 		const cmd = programWords(command);
 		for (const sub of command.substitutions) classifyShellList(sub.commands, depth + 1, extra, found);
 		for (const doc of command.documents) classifyShellList(heredocExpansions(doc), depth + 1, extra, found);
-		const source = shellSource(commands, index, files);
-		if (source) classifyShellList(shellCommands(source), depth + 1, extra, found);
+		for (const source of shellSources(commands, index, files)) classifyShellList(shellCommands(source), depth + 1, extra, found);
 		if (basename(cmd[0] ?? "") === "cratis") {
 			const verdict = classify(cmd.slice(1), extra);
 			if (verdict) found.push({ text: cmd.join(" "), ...verdict });
@@ -453,9 +446,10 @@ function classifyShellList(commands: ShellCommand[], depth: number, extra: Reado
 /** Find every `cratis chronicle` invocation in command position and classify it. */
 export function classifyCratisInvocations(command: string, depth = 0, extraReadOnly: readonly string[] = []): CratisInvocation[] {
 	const found: CratisInvocation[] = [];
-	if (depth <= 4 && /cratis/i.test(command)) {
-		classifyShellList(shellCommands(command), depth, new Set(extraReadOnly.map(normalizePath)), found);
-	}
+	if (depth > 4 || !/cratis/i.test(command)) return found;
+	const commands = shellCommands(command), extra = new Set(extraReadOnly.map(normalizePath));
+	if (hasOpaqueRunner(commands)) return classifyOpaqueText(command, extra);
+	classifyShellList(commands, depth, extra, found);
 	return found;
 }
 

@@ -147,6 +147,34 @@ test("heredocs passed to a shell as source or expanded by the shell are still cl
 	]) assert.ok(found(c).length > 0, c);
 });
 
+test("opaque runners receive conservative whole-command classification", () => {
+	for (const command of [
+		"ssh -C host cratis chronicle events append x",
+		"ssh host -- cratis chronicle observers replay x",
+		"docker run --pid host img cratis chronicle observers replay x",
+		"docker run --entrypoint bash img -c 'cratis chronicle events append x'",
+		"docker run --entrypoint echo img cratis chronicle events append x",
+		"kubectl -n prod exec p -- bash -c 'cratis chronicle events append x'",
+		"docker compose exec svc cratis chronicle events append x", "podman run img cratis chronicle events append x",
+		"ssh host true; printf %s 'cratis chronicle events append x'",
+		"printf %s \"$(ssh host true)\"; printf %s 'cratis chronicle events append x'",
+		"bash -c 'ssh host true'; printf %s 'cratis chronicle events append x'",
+	]) assert.ok(risky(command).length > 0, command);
+	for (const command of [
+		"echo 'ssh host cratis chronicle events append x'",
+		"lanes send -m 'docker run img cratis chronicle events append x'",
+	]) assert.deepEqual(found(command), [], command);
+});
+
+test("shell stdin candidates are all checked when file redirects and heredocs compete", () => {
+	for (const command of [
+		"bash < /dev/null <<EOF\ncratis chronicle events append x\nEOF",
+		"bash <<EOF < /dev/null\ncratis chronicle events append x\nEOF",
+		"cat > replay.sh <<'EOF'\ncratis chronicle events append x\nEOF\nbash <<EOF < replay.sh\ntrue\nEOF",
+		"cat > replay.sh <<'EOF'\ncratis chronicle events append x\nEOF\nbash < replay.sh <<EOF\ntrue\nEOF",
+	]) assert.ok(risky(command).length > 0, command);
+});
+
 test("heredoc skip is not a bypass: executed or expanded heredoc content is still classified", () => {
 	for (const c of [
 		"cat <<'EOF' | sh\ncratis chronicle replay x\nEOF",

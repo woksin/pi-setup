@@ -17,6 +17,7 @@ test("issue/comment edit commands are blocked with append-only guidance", () => 
 const writes = [
 	"gh issue create", "gh pr comment 1 --body x", "gh issue reopen 1 --comment x", "gh pr reopen 1 -cmessage",
 	"gh issue edit 1 -tTitle", "gh pr review 1 -abtext", "gh pr merge 1 --subject=Title", "gh issue close 1 -Ffile",
+	"gh pr revert 1 -t title -b body", "gh pr revert 1 -b x -t y",
 	"gh release create v1", "gh release edit v1", "gh gist create file", "gh gist edit abc", "gh alias import file", "gh alias set foo '!script'",
 	"gh --repo o/r issue create", "gh -Ro/r pr create", "gh --hostname github.com api repos/o/r -XPOST",
 	"gh api repos/o/r -XPOST", "gh api repos/o/r --method=patch", "gh api repos/o/r -fX=x", "gh api repos/o/r -Fkey=@file", "gh api repos/o/r --input file",
