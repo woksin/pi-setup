@@ -56,7 +56,7 @@ Agent frontmatter in `~/.pi/agent/agents/*.md` is the source of model routing; n
 
 ## Questions
 
-Decide technical questions yourself. Ask the user (`user_questions`, then end the turn) only for credentials, money, production, irreversible/one-way decisions, majors, or product intent. Record only the user's exact words as answers.
+Decide technical questions yourself. Ask the user (`user_questions`, then end the turn) only for credentials, money, production effects the request does not name, irreversible/one-way decisions, majors, or product intent. Record only the user's exact words as answers.
 
 ## Git, GitHub and shipping
 
@@ -78,7 +78,7 @@ Decide technical questions yourself. Ask the user (`user_questions`, then end th
 - Build and test in the checkout itself, never in extracted copies or snapshots of a repository: one full .NET build of a large solution is tens of GiB and copies are never cleaned up.
 - Never lose uncommitted/untracked work or unreferenced commits: no `git clean -fdx`, forced worktree removal, blanket `.ai-work/` deletion or deleting a live session's cwd. Scratch goes in ignored `.ai-work/`.
 - Never `docker image prune -a` / `docker system prune -a`.
-- Guards are the user's switch: report blocks, never disable or bypass them. State-changing MCP calls need approval. Never route around a model refusal.
+- Guards are the user's switch: report blocks, never disable or bypass them. State-changing MCP calls need approval unless the request names the call. Never route around a model refusal.
 - Reproducible setup defects: `report-setup-issue`. Never patch the live install to work around them.
 
 ## Context

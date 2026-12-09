@@ -554,13 +554,19 @@ async function productionCheck(target: string, context: string, config: Producti
 	return productionTarget(target, context, process.env, config, ports, explicit === undefined ? undefined : lookupCratisContext(explicit));
 }
 
+const PRODUCTION_DENIAL_GUIDANCE =
+	"No production approval path is available in this mode. Do not retry or work around this. " +
+	"Report the exact command, the target server/context, what it will change and why to the user (or L0), who can run it.";
+
 /** The confirmation switch cannot authorize production writes (including headless sessions). */
 async function withoutConfirmation(risky: CratisInvocation[], command: string, config: ProductionConfig, ctx: ExtensionContext) {
 	const target = [...risky.map(i => i.text), ...(command.match(/CHRONICLE_CONNECTION_STRING=\S+/g) ?? [])].join(" ");
 	const production = await productionCheck(target, await activeContext(), config);
 	if (production) return {
 		block: true,
-		reason: `cratis-cli-guard: state-changing cratis command(s) denied on production (/guards off cratis does not cover production). Matched rule: ${production}.\n${risky.map(i => `  ${i.text}`).join("\n")}`,
+		reason:
+			`cratis-cli-guard: state-changing cratis command(s) denied on production (/guards off cratis does not cover production). Matched rule: ${production}.\n${risky.map(i => `  ${i.text}`).join("\n")}\n` +
+			PRODUCTION_DENIAL_GUIDANCE,
 	};
 	if (ctx.hasUI) ctx.ui.notify(`cratis-cli-guard off: allowed '${risky.map(i => i.text).join("; ").replace(/\s+/g, " ").slice(0, 180)}'`, "info");
 	return undefined;
@@ -601,7 +607,12 @@ export default function (pi: ExtensionAPI) {
 				// A human lifted the Cratis block; the production check is the part Cratis does not have.
 				const target = [...covered.map(i => i.text), ...(command.match(/CHRONICLE_CONNECTION_STRING=\S+/g) ?? [])].join(" ");
 				const production = await productionCheck(target, await activeContext(), config);
-				if (production) return { block: true, reason: `cratis-cli-guard: state-changing cratis command(s) denied on production (CRATIS_HOOKS_ALLOW_STORE_MUTATIONS does not cover production). Matched rule: ${production}.\n${covered.map(i => `  ${i.text}`).join("\n")}` };
+				if (production) return {
+					block: true,
+					reason:
+						`cratis-cli-guard: state-changing cratis command(s) denied on production (CRATIS_HOOKS_ALLOW_STORE_MUTATIONS does not cover production). Matched rule: ${production}.\n${covered.map(i => `  ${i.text}`).join("\n")}\n` +
+						PRODUCTION_DENIAL_GUIDANCE,
+				};
 			}
 			if (risky.length === 0) return undefined;
 		}
@@ -619,8 +630,7 @@ export default function (pi: ExtensionAPI) {
 					block: true,
 					reason:
 						`cratis-cli-guard: state-changing cratis command(s) denied on production (read-only list: ${readOnlyList(config.extraReadOnly).join(", ")}); ask L0. Matched rule: ${production}.\n${list}\n` +
-						"Do not retry or work around this. Report the exact command, the target server/context, what it will change " +
-						"and why to the user (or L0), who can run it; non-production targets run without a prompt.",
+						PRODUCTION_DENIAL_GUIDANCE + " Non-production targets run without a prompt.",
 				};
 			}
 			orchLog("cratis", "allow", detail);
@@ -633,7 +643,8 @@ export default function (pi: ExtensionAPI) {
 				reason:
 					`cratis-cli-guard: state-changing or unrecognised cratis command(s) blocked without a UI:\n${list}\n` +
 					"Do not retry or work around this. Report the exact command, the target server/context, " +
-					"what it will change and why, so the user can run it or approve it.",
+					"what it will change and why to the user. For interactive approval, the user can select 'Yes, run it' " +
+					"in the cratis confirmation prompt in a non-orchestrated Pi session.",
 			};
 		}
 
