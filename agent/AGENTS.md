@@ -27,6 +27,17 @@ The Cratis AI corpus installer (`cratis ai`) picks the rules and skills per repo
 
 - **Applications built on the Cratis platform** (Ada, Direct, Studio, …): the risk lives in the event model / Screenplay — event types, commands, read models and how they flow. Spend review effort there, before code. Implementation is recipe-driven (how to use Chronicle, Arc, Arc React, Components); add a Given/When/Then spec only for a new or changed command outcome or view that existing specs do not cover, no extra review. Where a corpus rule demands more specs, this policy is the intent; report the conflict.
 - **Platform repositories** (Chronicle, Arc, Fundamentals, Components, Arc.TypeScript, Arc.Go, …): public API and runtime behaviour are contracts for every consumer. Specs cover caller-visible behaviour; breaking changes are majors.
+
+### Cratis Direct is the default way to get Cratis work done
+
+New Cratis work (a feature, an improvement, a decision to act on) goes into Cratis Direct production as a story, and Direct itself does the work through the story's journey. Do every step yourself; do not hand steps back to the user:
+
+1. Register the story with the `direct` MCP (`direct_story_create`, then `direct_story_update` for the description; check `direct_story_search` first). Write the description as slices with a "done when".
+2. Mark it ready and start its journey once Cartographer has filed its issues (`Filing` = filed). Marking ready is person-only and refused over MCP; when the user asked for the work, do it as them through the audited production proxy (`scripts/production-direct-proxy.sh` in Cratis/Direct, write mode), the same way for any step MCP refuses or lacks scope for.
+3. Product decisions go through `direct_decision_propose`; verdicts stay with a person. Questions for the user go through `direct_question_ask`.
+4. Follow progress with `direct_journey_get`, `direct_work_search` and `direct_events_wait`; work locally on an issue only when Direct hands it out (`direct_work_claim`).
+
+If `direct` will not connect with `organization_required`, set a default organization (`direct_switch_organization`, or the `SetDefaultOrganization` command through the proxy). Missing story or decision scopes: the `oauth.scope` of the `direct` entry in `mcp-adapter.json`, then `/reload` and sign in again.
 <!-- pi-setup:cratis:end -->
 
 ## Tests
