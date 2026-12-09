@@ -2,6 +2,7 @@
 import { shellInvocations } from "./shell-invocations.ts";
 import { basename } from "node:path";
 import { simpleCommands } from "../extensions/wait-guard.ts";
+import { shellCommands } from "../extensions/cratis-cli-guard.ts";
 import { APPEND_ONLY_REASON } from "./publish-request.ts";
 
 export type PublicationCode = "gh-publication" | "http-publication" | "unsupported-env" | "malformed-execution";
@@ -84,27 +85,79 @@ function ghCommand(words: Words): { args: Words; unknown?: boolean } {
 	return { args: words.slice(index) };
 }
 const textFlag = (word: Word) => /^--(?:title|body|body-file|comment|subject)(?:=|$)/.test(word) || /^-[^-]*[tbFc]/.test(word);
-function apiWrite(args: Words): boolean {
-	let method: string | undefined, payload = false;
-	for (let index = 1; index < args.length; index++) {
-		const word = args[index];
-		if (/^(?:\/?graphql|https:\/\/api\.github\.com\/graphql)$/.test(word)) return true;
-		if (["--method", "-X"].includes(word)) { method = args[++index] ?? ""; continue; }
-		if (/^(?:--method=|-X.)/.test(word)) method = word.replace(/^(?:--method=|-X)/, "");
-		if (/^(?:--(?:field|raw-field|input)(?:=|$)|-[fF])/.test(word)) payload = true;
+const notesFlag = (word: Word) => /^--(?:notes(?:-.*)?|generate-notes)(?:=|$)/.test(word);
+const graphqlEndpoint = /^(?:\/?graphql|https:\/\/[^/]+\/graphql)$/;
+interface ApiRequest { endpoint: string; method?: string; fields: string[]; input: boolean; unknown: boolean }
+const API_VALUE = new Set(["--hostname", "--header", "-H", "--jq", "-q", "--template", "-t", "--cache", "--preview", "-p"]);
+const API_BOOLEAN = new Set(["--paginate", "--slurp", "--silent", "--include", "-i", "--verbose"]);
+function apiRequest(args: Words): ApiRequest {
+	const request: ApiRequest = { endpoint: "", fields: [], input: false, unknown: false };
+	for (let i = 1; i < args.length; i++) {
+		const word = args[i];
+		const option = /^(--[^=]+|-)(?:=(.*))?$/.exec(word);
+		const short = /^(-[XFfHqtp])(.*)$/.exec(word);
+		const flag = short?.[1] ?? option?.[1] ?? word;
+		const attached = short ? short[2].replace(/^=/, "") || undefined : option?.[2];
+		const value = () => attached ?? args[++i] ?? "";
+		if (flag === "-X" || flag === "--method") {
+			if (request.method !== undefined) request.unknown = true;
+			request.method = value().toUpperCase();
+		} else if (["-f", "-F", "--field", "--raw-field"].includes(flag)) request.fields.push(value());
+		else if (flag === "--input") { request.input = true; value(); }
+		else if (API_VALUE.has(flag)) value();
+		else if (API_BOOLEAN.has(flag)) continue;
+		else if (word === "--") {
+			if (!request.endpoint && i + 2 === args.length) request.endpoint = args[i + 1];
+			else request.unknown = true;
+			break;
+		} else if (!word.startsWith("-") && !request.endpoint) request.endpoint = word;
+		else request.unknown = true;
 	}
-	return method === undefined ? payload : method.toUpperCase() !== "GET";
+	return request;
 }
-function ghWrite(words: Words): boolean {
+function fieldKey(field: string): string { return field.split("=", 1)[0]; }
+function graphqlRead(fields: string[]): boolean {
+	const queries = fields.filter(field => fieldKey(field) === "query");
+	return queries.length === 1 && /^query=\s*(?:query\b|\{)/.test(queries[0]) && !/\bmutation\b/.test(queries[0])
+		&& fields.every(field => /^(?:query|operationName|variables\[[A-Za-z_]\w*\]|[A-Za-z_]\w*)=/.test(field)
+			&& !/^(?:body|title|comment|subject)$/.test(fieldKey(field)));
+}
+function textFreeApi(request: ApiRequest): boolean {
+	const { endpoint, method, fields } = request;
+	const path = endpoint.replace(/^https:\/\/[^/]+\//, "").replace(/^\//, "");
+	const exactFields = (pattern: RegExp) => fields.every(field => pattern.test(field));
+	if (method === "PUT" && /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/merge$/.test(path)) {
+		return exactFields(/^(?:merge_method=(?:merge|squash|rebase)|sha=[0-9a-f]{40})$/i);
+	}
+	const resource = /^repos\/[^/]+\/[^/]+\/issues\/\d+\/(labels|assignees)(?:\/([^/?#]+))?$/.exec(path);
+	if (resource) {
+		if (resource[2]) return method === "DELETE" && !fields.length;
+		return ["POST", "PUT", "DELETE"].includes(method ?? (fields.length ? "POST" : "GET")) &&
+			exactFields(resource[1] === "labels" ? /^labels\[\](?:=(?!@).*)?$/ : /^assignees\[\](?:=(?!@).*)?$/);
+	}
+	return false;
+}
+function apiWrite(args: Words, isLiteral: () => boolean): boolean {
+	const request = apiRequest(args);
+	if (request.input || request.unknown) return true;
+	if (graphqlEndpoint.test(request.endpoint)) {
+		return ![undefined, "GET", "POST"].includes(request.method) || !graphqlRead(request.fields) || !isLiteral();
+	}
+	if ((request.method === undefined || request.method === "GET") && !request.fields.length) return false;
+	return !textFreeApi(request);
+}
+function ghWrite(words: Words, isLiteral: () => boolean): boolean {
 	const { args, unknown } = ghCommand(words);
 	if (unknown) return true;
 	const [family, verb] = args;
-	if (family === "api") return apiWrite(args);
-	if (["release", "gist"].includes(family)) return ["create", "edit"].includes(verb);
+	if (family === "api") return apiWrite(args, isLiteral);
+	if (family === "release") return ["create", "edit"].includes(verb) || args.slice(2).some(notesFlag);
+	if (family === "gist") return ["create", "edit"].includes(verb);
 	if (family === "alias") return ["set", "import"].includes(verb);
 	if (!["issue", "pr"].includes(family)) return false;
+	if (["view", "list", "status", "checks", "diff"].includes(verb)) return false;
 	if (["create", "new", "comment"].includes(verb)) return true;
-	return ["edit", "review", "close", "reopen", "merge"].includes(verb) && args.slice(2).some(textFlag);
+	return args.slice(2).some(textFlag);
 }
 function githubUrl(value: Word): boolean {
 	try { return ["api.github.com", "uploads.github.com"].includes(new URL(value).hostname); }
@@ -156,16 +209,28 @@ function httpWrite(words: Words): boolean {
 	for (let index = 1; index < words.length;) index += httpArgument({ words, index, state });
 	return state.target && state.write;
 }
-function executablePublication(command: Executable): PublicationCode | undefined {
+function executablePublication(command: Executable, isLiteral: () => boolean): PublicationCode | undefined {
 	if (command.unsupported) return "unsupported-env";
 	const { words } = command, name = basename(words[0] ?? "");
-	if (name === "gh" && ghWrite(words)) return "gh-publication";
+	if (name === "gh" && ghWrite(words, isLiteral)) return "gh-publication";
 	if (["curl", "wget"].includes(name) && httpWrite(words)) return "http-publication";
 }
 /** Literal top-level commands only: no interpreter/eval/script/xargs/substitution inspection. */
 export function publicationGuard(command: string): PublicationCode | undefined {
+	let literalCommands: Map<string, boolean> | undefined;
 	for (const tokens of simpleCommands(command.replace(/\\\r?\n/g, ""), false, true)) {
-		const code = executablePublication(executable(tokens));
+		const code = executablePublication(executable(tokens), () => {
+			// Only GraphQL's exemption needs quote provenance: single-quoted variables are
+			// GraphQL syntax, but shell interpolations can change the operation entirely.
+			if (!literalCommands) {
+				literalCommands = new Map();
+				for (const call of shellCommands(command)) {
+					const key = JSON.stringify(call.words);
+					literalCommands.set(key, !call.dynamic.size && literalCommands.get(key) !== false);
+				}
+			}
+			return literalCommands.get(JSON.stringify(tokens)) === true;
+		});
 		if (code) return code;
 	}
 }
