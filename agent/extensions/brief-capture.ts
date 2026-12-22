@@ -20,6 +20,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", (event, ctx) => {
 		try {
 			if (roles.role(ctx.sessionManager.getSessionId()) !== "subagent" || !captureEnabled()) return;
+			// An in-memory session keeps no entry, so nothing could ever lead to the copy.
+			if (!ctx.sessionManager.getSessionFile()) return;
 			const record = captureBriefs(event.prompt, ctx.cwd);
 			if (record) pi.appendEntry("brief-capture", record);
 			if (Date.now() - lastPrune > PRUNE_INTERVAL_MS) {

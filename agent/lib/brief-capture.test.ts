@@ -21,6 +21,12 @@ test("finds briefs and plans, not other files or URLs", () => {
 	assert.deepEqual(briefReferences(".ai-work/notes.md .ai-work/plan.md", 2), [".ai-work/plan.md"]);
 });
 
+test("stays fast on long runs without a path", () => {
+	const start = performance.now();
+	for (const unit of ["+", "](", "`", "a.", "/", `${"+".repeat(1023)} `]) assert.deepEqual(briefReferences(unit.repeat(128 * 1024 / unit.length)), []);
+	assert.ok(performance.now() - start < 2000);
+});
+
 test("ignores briefs named only in an inherited parent conversation", () => {
 	const prompt = "# Parent Conversation Context\n\n[User]: old plan.md\n\n---\n# Your Task (below)\nDo brief.md";
 	assert.deepEqual(briefReferences(delegatedTask(prompt)), ["brief.md"]);
@@ -57,10 +63,27 @@ test("follows briefs one level and reports missing, oversized and capped referen
 test("stores nothing for a brief with a credential or a link to another kind of file", () => {
 	const { cwd, dir, write } = setup();
 	write("plan.md", `token ${"sk-ant-"}${"a1B2".repeat(10)}`);
+	write("plan-2.md", `- **Password:** ${"a1B2".repeat(5)}`);
 	symlinkSync(write("other.json", "{}"), join(cwd, "brief.md"));
-	const record = captureBriefs("plan.md brief.md", cwd, dir)!;
-	assert.deepEqual(record.captures.map(c => [c.status, c.sha256]), [["withheld", undefined], ["unresolved", undefined]]);
+	const record = captureBriefs("plan.md plan-2.md brief.md", cwd, dir)!;
+	assert.deepEqual(record.captures.map(c => [c.status, c.sha256]), [["withheld", undefined], ["withheld", undefined], ["unresolved", undefined]]);
 	assert.deepEqual(readdirSync(dir), []);
+});
+
+test("does not report a planted file or link as a copy", () => {
+	const { cwd, dir, write } = setup();
+	symlinkSync(write("plan.md", "one"), join(dir, `${sha("one")}.md`));
+	writeFileSync(join(dir, `${sha("two")}.md`), "other");
+	write("brief.md", "two");
+	assert.deepEqual(captureBriefs("plan.md brief.md", cwd, dir)!.captures.map(c => [c.status, c.sha256]), [["error", undefined], ["error", undefined]]);
+});
+
+test("refuses a store inside a repository", () => {
+	const { cwd } = setup();
+	mkdirSync(join(cwd, "captures"));
+	assert.equal(captureEnabled(join(cwd, "captures")), true);
+	mkdirSync(join(cwd, ".git"));
+	assert.equal(captureEnabled(join(cwd, "captures")), false);
 });
 
 test("prunes only expired copies", () => {
@@ -80,7 +103,7 @@ test("records only in subagent sessions and only after opting in", () => {
 	write("plan.md", "one");
 	const handlers: Record<string, any> = {}, entries: any[] = [];
 	extension({ on: (n: string, h: any) => { handlers[n] = h; }, appendEntry: (type: string, data: any) => entries.push([type, data]) } as any);
-	const ctx = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id } });
+	const ctx = (id: string) => ({ cwd, sessionManager: { getSessionId: () => id, getSessionFile: () => "session.jsonl" } });
 	const roles = processRoles(), primary = roles.primary, previous = process.env.PI_BRIEF_CAPTURE_DIR;
 	const off = join(dir, "off"), on = join(dir, "on");
 	try {
@@ -92,6 +115,8 @@ test("records only in subagent sessions and only after opting in", () => {
 		chmodSync(on, 0o755);
 		process.env.PI_BRIEF_CAPTURE_DIR = on;
 		handlers.before_agent_start({ prompt: "plan.md" }, ctx("main"));
+		handlers.before_agent_start({ prompt: "plan.md" }, { cwd, sessionManager: { getSessionId: () => "child", getSessionFile: () => undefined } });
+		assert.deepEqual(readdirSync(on), []);
 		assert.deepEqual(entries, []);
 		handlers.before_agent_start({ prompt: "plan.md" }, ctx("child"));
 		assert.deepEqual(entries.map(([type, data]) => [type, data.captures[0].sha256]), [["brief-capture", sha("one")]]);

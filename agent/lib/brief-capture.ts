@@ -6,9 +6,9 @@
  * Opt-in: nothing is read or stored until `~/.pi/agent/brief-captures/` exists (PI_BRIEF_CAPTURE_DIR overrides).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathSensitive } from "./secret-mask.ts";
 
 export const MAX_BYTES = 256 * 1024;
@@ -29,7 +29,9 @@ export interface Capture {
 export interface BriefRecord { version: 1; captures: Capture[]; omitted: number }
 
 const URL_TEXT = /\b(?:https?|file|ftp):\/\/[^\s`<>\]"')]+/gi;
-const QUOTED = /`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'|\]\(([^)\n]+)\)/g;
+// Paths are at most 1024 characters: the bound keeps matching linear on hostile or generated text.
+const QUOTED = /`([^`\n]{1,1024})`|"([^"\n]{1,1024})"|'([^'\n]{1,1024})'|\]\(([^)\n]{1,1024})\)/g;
+const PATH_RUN = /[\w.@~%+={}/?*[\]-]+/g;
 const FILE = /(?<![\w./-])(?:~\/|\/|\.\.?\/)?[\w.@~%+={}/?*[\]-]+\.[a-zA-Z0-9]{1,12}(?![\w/-]|\.[\w/])/g;
 const WHOLE_FILE = new RegExp(`^(?:${FILE.source})$`);
 const SPACED_FILE = /^[A-Za-z0-9_/~.@+() -]+\.[A-Za-z0-9]{1,12}$/;
@@ -53,7 +55,10 @@ export function briefReferences(text: string, depth: 1 | 2 = 1): string[] {
 		found.push([args[4] as number, value]);
 		return " ".repeat(match.length);
 	});
-	for (const m of rest.matchAll(FILE)) found.push([m.index, m[0]]);
+	for (const run of rest.matchAll(PATH_RUN)) {
+		if (run[0].length > 1024) continue;
+		for (const m of run[0].matchAll(FILE)) found.push([run.index + m.index, m[0]]);
+	}
 	const briefs = found.sort((a, b) => a[0] - b[0]).map(f => f[1])
 		.filter(v => isBrief(v) && (depth === 1 || /^(?:brief|plan)/i.test(basename(v))));
 	return [...new Set(briefs)];
@@ -77,11 +82,18 @@ export function captureDir(): string {
 	return process.env.PI_BRIEF_CAPTURE_DIR || join(homedir(), ".pi", "agent", "brief-captures");
 }
 
-/** True when the owner opted in by creating the directory. Narrows it to the owner; a symlink is refused. */
+function insideRepository(dir: string): boolean {
+	for (let at = realpathSync(dir); ; at = dirname(at)) {
+		if (existsSync(join(at, ".git"))) return true;
+		if (at === dirname(at)) return false;
+	}
+}
+
+/** True when the owner opted in by creating the directory. Narrows it to the owner; a symlink or a directory in a repository is refused. */
 export function captureEnabled(dir = captureDir()): boolean {
 	try {
 		const st = lstatSync(dir);
-		if (!st.isDirectory()) return false;
+		if (!st.isDirectory() || insideRepository(dir)) return false;
 		if (st.mode & 0o077) chmodSync(dir, 0o700);
 		return true;
 	} catch { return false; }
@@ -94,9 +106,23 @@ function store(dir: string, sha256: string, content: Buffer): void {
 	try { linkSync(temporary, target); }
 	catch (e) {
 		if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+		if (!lstatSync(target).isFile() || !readFileSync(target).equals(content)) throw new Error("existing copy does not match its hash");
 		const now = new Date();
 		utimesSync(target, now, now);
 	} finally { unlinkSync(temporary); }
+}
+
+/** At most `limit` bytes, whatever the file grows to while it is read. */
+function readUpTo(fd: number, limit: number): Buffer {
+	const buffer = Buffer.alloc(limit);
+	let length = 0;
+	for (let n; length < limit && (n = readSync(fd, buffer, length, limit - length, null)) > 0;) length += n;
+	return buffer.subarray(0, length);
+}
+
+/** The shared scanner, also applied without Markdown emphasis, which hides `**Password:** value` from it. */
+function hasCredential(text: string): boolean {
+	return pathSensitive(text) || pathSensitive(text.replace(/[*`]/g, ""));
 }
 
 function captureOne(reference: string, depth: 1 | 2, cwd: string, dir: string): { capture: Capture; text?: string } {
@@ -112,12 +138,12 @@ function captureOne(reference: string, depth: 1 | 2, cwd: string, dir: string): 
 		fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		const st = fstatSync(fd);
 		if (!st.isFile()) return { capture };
-		if (st.size > MAX_BYTES) return { capture: { ...capture, status: "too-large", bytes: st.size } };
-		const content = readFileSync(fd);
+		const content = readUpTo(fd, MAX_BYTES + 1);
+		if (content.length > MAX_BYTES) return { capture: { ...capture, status: "too-large", bytes: st.size } };
 		capture.bytes = content.length;
 		const text = content.toString("utf8");
 		// Neither copy nor hash: the hash of a short secret can be guessed.
-		if (pathSensitive(text)) return { capture: { ...capture, status: "withheld" } };
+		if (hasCredential(text)) return { capture: { ...capture, status: "withheld" } };
 		const sha256 = createHash("sha256").update(content).digest("hex");
 		store(dir, sha256, content);
 		return { capture: { ...capture, status: "captured", sha256 }, text };
