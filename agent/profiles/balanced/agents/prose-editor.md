@@ -6,7 +6,7 @@ color: teal
 model: anthropic/claude-sonnet-5-6
 thinking: low
 tools: read, write, edit, grep, find, ls
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: true
 prompt_mode: append
 ---

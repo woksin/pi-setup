@@ -5,7 +5,7 @@ description: Worker (Claude Sonnet 5.6, low) for mechanical, well-specified work
 color: gray
 model: anthropic/claude-sonnet-5-6
 thinking: low
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: false
 prompt_mode: append
 ---

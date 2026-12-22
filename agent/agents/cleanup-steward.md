@@ -5,7 +5,7 @@ description: Post-work cleanup operator (GPT-6.2 Sol, medium). Inventories task 
 color: yellow
 model: openai-codex/gpt-6.2-sol
 thinking: medium
-extensions: [kill-guard, provider-fallback, ai-work-lifecycle, issue-work, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, provider-fallback, ai-work-lifecycle, issue-work, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: true
 prompt_mode: append
 ---

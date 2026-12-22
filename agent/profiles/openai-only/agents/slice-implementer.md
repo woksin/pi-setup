@@ -5,7 +5,7 @@ description: Implementation worker (GPT-6.1 Terra, medium) for one already-desig
 color: cyan
 model: openai-codex/gpt-6.1-terra
 thinking: medium
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: false
 prompt_mode: append
 ---

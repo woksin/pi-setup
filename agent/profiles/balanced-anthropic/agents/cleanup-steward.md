@@ -5,7 +5,7 @@ description: Post-work cleanup operator (status, closing completed or obsolete i
 color: yellow
 model: anthropic/claude-sonnet-5-6
 thinking: medium
-extensions: [kill-guard, provider-fallback, ai-work-lifecycle, issue-work, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, provider-fallback, ai-work-lifecycle, issue-work, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: true
 prompt_mode: append
 ---

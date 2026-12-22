@@ -5,7 +5,7 @@ description: Implementation worker (GPT-6.2 Sol, xhigh) for well-specified codin
 color: blue
 model: openai-codex/gpt-6.2-sol
 thinking: xhigh
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask, pi-mcp-adapter]
 skills: false
 prompt_mode: replace
 ---

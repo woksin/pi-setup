@@ -6,7 +6,7 @@ color: cyan
 model: anthropic/claude-haiku-5-5
 thinking: medium
 tools: read, grep, find, ls, ext:pi-web-access
-extensions: [kill-guard, pi-web-access, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, pi-web-access, provider-fallback, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: false
 prompt_mode: append
 ---

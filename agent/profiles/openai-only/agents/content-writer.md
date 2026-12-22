@@ -6,7 +6,7 @@ color: pink
 model: openai-codex/gpt-6.2-astra
 thinking: high
 tools: read, write, edit, grep, find, ls, ext:pi-web-access
-extensions: [kill-guard, pi-web-access, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, pi-web-access, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: true
 prompt_mode: append
 ---
