@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 1d19d2c9d19d7c6a50b9ccd6ddc6d7e62b1da3f820951a8f149e39b3f204c38b
+// pi-setup-source-sha256: 99e4e68ec3deaa6637cdc348a6c16b0f8a6239f94dae948b8d133f78dac1b0f4
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -5205,8 +5205,8 @@ var init_run = __esm({
     init_backend();
     init_status_line();
     init_registration();
-    DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-5";
-    DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-5";
+    DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-6";
+    DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-6";
   }
 });
 

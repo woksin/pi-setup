@@ -1,9 +1,9 @@
 ---
 name: scout
 display_name: Scout
-description: 'Read-only research helper (Claude Sonnet 5.5, medium) with web search and local read access. Use it to fetch, extract and summarise sources — pages, docs, changelogs, local files — so the main model can judge them. Its output is raw material, not verified fact: it must return URLs and quotes for everything. Cannot edit files.'
+description: 'Read-only research helper (Claude Sonnet 5.6, medium) with web search and local read access. Use it to fetch, extract and summarise sources — pages, docs, changelogs, local files — so the main model can judge them. Its output is raw material, not verified fact: it must return URLs and quotes for everything. Cannot edit files.'
 color: cyan
-model: anthropic/claude-sonnet-5-5
+model: anthropic/claude-sonnet-5-6
 thinking: medium
 tools: read, grep, find, ls, ext:pi-web-access
 extensions: [kill-guard, pi-web-access, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]

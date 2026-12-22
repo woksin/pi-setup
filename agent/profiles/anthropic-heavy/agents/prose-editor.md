@@ -1,9 +1,9 @@
 ---
 name: prose-editor
 display_name: Prose editor
-description: 'Focused copy editor (Claude Sonnet 5.5, low) for shortening, polishing or reformatting supplied text with established facts. Not for research, new conceptual documentation or voice-sensitive public content; use doc-writer or content-writer for those.'
+description: 'Focused copy editor (Claude Sonnet 5.6, low) for shortening, polishing or reformatting supplied text with established facts. Not for research, new conceptual documentation or voice-sensitive public content; use doc-writer or content-writer for those.'
 color: teal
-model: anthropic/claude-sonnet-5-5
+model: anthropic/claude-sonnet-5-6
 thinking: low
 tools: read, write, edit, grep, find, ls
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, pi-context-budget, output-cap, subagent-cache, observation-mask]

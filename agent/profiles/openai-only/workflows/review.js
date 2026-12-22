@@ -27,7 +27,7 @@
  * for exploitable ones), never drop them. Added 2026-10-29 after GHSA-qr53-922q-xh7r slipped through review.
  *
  * Quick mode: one review by the provider that did NOT write the work, no verification:
- * GPT-6.2 Sol (`sol-reviewer`, high) for Claude-written work, Opus 5.5 (`reviewer`, medium)
+ * GPT-6.2 Sol (`sol-reviewer`, high) for Claude-written work, Opus 5.6 (`reviewer`, medium)
  * for GPT-written work.
  *
  * args: {
