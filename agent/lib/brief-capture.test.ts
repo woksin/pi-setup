@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, 
 import { join } from "node:path";
 import { test } from "node:test";
 import extension from "../extensions/brief-capture.ts";
-import { briefReferences, captureBriefs, captureEnabled, delegatedTask, MAX_BYTES, MAX_FIRST_LEVEL, pruneCaptures, RETENTION_MS } from "./brief-capture.ts";
+import { briefReferences, captureBriefs, captureEnabled, delegatedTask, MAX_BYTES, MAX_FIRST_LEVEL, MAX_TOTAL_BYTES, pruneCaptures, RETENTION_MS } from "./brief-capture.ts";
 import { processRoles } from "./output-cap.ts";
 import { tempDir } from "./test-tmp.ts";
 
@@ -64,10 +64,18 @@ test("stores nothing for a brief with a credential or a link to another kind of 
 	const { cwd, dir, write } = setup();
 	write("plan.md", `token ${"sk-ant-"}${"a1B2".repeat(10)}`);
 	write("plan-2.md", `- **Password:** ${"a1B2".repeat(5)}`);
+	write("plan-3.md", `__Password:__ ${"a1B2".repeat(5)}`);
 	symlinkSync(write("other.json", "{}"), join(cwd, "brief.md"));
-	const record = captureBriefs("plan.md plan-2.md brief.md", cwd, dir)!;
-	assert.deepEqual(record.captures.map(c => [c.status, c.sha256]), [["withheld", undefined], ["withheld", undefined], ["unresolved", undefined]]);
+	const record = captureBriefs("plan.md plan-2.md plan-3.md brief.md", cwd, dir)!;
+	assert.deepEqual(record.captures.map(c => [c.status, c.sha256]), [["withheld", undefined], ["withheld", undefined], ["withheld", undefined], ["unresolved", undefined]]);
 	assert.deepEqual(readdirSync(dir), []);
+});
+
+test("reads a bounded total per start", () => {
+	const { cwd, dir, write } = setup();
+	const names = Array.from({ length: MAX_TOTAL_BYTES / MAX_BYTES + 1 }, (_, i) => `plan-${i}.md`);
+	for (const name of names) write(name, `${name}${" x".repeat(MAX_BYTES / 2)}`.slice(0, MAX_BYTES));
+	assert.deepEqual(captureBriefs(names.join(" "), cwd, dir)!.captures.map(c => c.status), [...names.slice(1).map(() => "captured"), "too-large"]);
 });
 
 test("does not report a planted file or link as a copy", () => {
@@ -75,7 +83,9 @@ test("does not report a planted file or link as a copy", () => {
 	symlinkSync(write("plan.md", "one"), join(dir, `${sha("one")}.md`));
 	writeFileSync(join(dir, `${sha("two")}.md`), "other");
 	write("brief.md", "two");
-	assert.deepEqual(captureBriefs("plan.md brief.md", cwd, dir)!.captures.map(c => [c.status, c.sha256]), [["error", undefined], ["error", undefined]]);
+	writeFileSync(join(dir, `${sha("three")}.md`), "three", { mode: 0o600 });
+	write("plan-3.md", "three");
+	assert.deepEqual(captureBriefs("plan.md brief.md plan-3.md", cwd, dir)!.captures.map(c => [c.status, c.sha256]), Array(3).fill(["error", undefined]));
 });
 
 test("refuses a store inside a repository", () => {

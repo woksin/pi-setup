@@ -6,12 +6,14 @@
  * Opt-in: nothing is read or stored until `~/.pi/agent/brief-captures/` exists (PI_BRIEF_CAPTURE_DIR overrides).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathSensitive } from "./secret-mask.ts";
 
 export const MAX_BYTES = 256 * 1024;
+/** Read and scanned per subagent start, over all briefs: bounds the time a start can be delayed. */
+export const MAX_TOTAL_BYTES = 512 * 1024;
 export const MAX_FIRST_LEVEL = 12;
 export const MAX_SECOND_LEVEL = 6;
 export const RETENTION_MS = 60 * 24 * 60 * 60 * 1000;
@@ -33,6 +35,7 @@ const URL_TEXT = /\b(?:https?|file|ftp):\/\/[^\s`<>\]"')]+/gi;
 const QUOTED = /`([^`\n]{1,1024})`|"([^"\n]{1,1024})"|'([^'\n]{1,1024})'|\]\(([^)\n]{1,1024})\)/g;
 const PATH_RUN = /[\w.@~%+={}/?*[\]-]+/g;
 const FILE = /(?<![\w./-])(?:~\/|\/|\.\.?\/)?[\w.@~%+={}/?*[\]-]+\.[a-zA-Z0-9]{1,12}(?![\w/-]|\.[\w/])/g;
+const READ_ONLY = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const WHOLE_FILE = new RegExp(`^(?:${FILE.source})$`);
 const SPACED_FILE = /^[A-Za-z0-9_/~.@+() -]+\.[A-Za-z0-9]{1,12}$/;
 const BRIEF_NAME = /^(?:brief.*|plan.*|handoff.*|.*prompt.*)\.md$/i;
@@ -99,6 +102,18 @@ export function captureEnabled(dir = captureDir()): boolean {
 	} catch { return false; }
 }
 
+/** Accept an existing copy only when it is a private, read-only file with exactly this content. */
+function reuse(target: string, content: Buffer): void {
+	const fd = openSync(target, READ_ONLY);
+	try {
+		const st = fstatSync(fd);
+		const intact = st.isFile() && (st.mode & 0o777) === 0o400 && st.size === content.length && readUpTo(fd, content.length + 1).equals(content);
+		if (!intact) throw new Error("existing copy is not the private read-only copy its name promises");
+		const now = new Date();
+		futimesSync(fd, now, now);
+	} finally { closeSync(fd); }
+}
+
 /** Publish the copy under its hash without ever replacing an existing one; a reused copy gets a new retention period. */
 function store(dir: string, sha256: string, content: Buffer): void {
 	const target = join(dir, `${sha256}.md`), temporary = join(dir, `.${randomUUID()}.tmp`);
@@ -106,9 +121,7 @@ function store(dir: string, sha256: string, content: Buffer): void {
 	try { linkSync(temporary, target); }
 	catch (e) {
 		if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-		if (!lstatSync(target).isFile() || !readFileSync(target).equals(content)) throw new Error("existing copy does not match its hash");
-		const now = new Date();
-		utimesSync(target, now, now);
+		reuse(target, content);
 	} finally { unlinkSync(temporary); }
 }
 
@@ -120,12 +133,14 @@ function readUpTo(fd: number, limit: number): Buffer {
 	return buffer.subarray(0, length);
 }
 
-/** The shared scanner, also applied without Markdown emphasis, which hides `**Password:** value` from it. */
+/** The shared scanner, also applied without Markdown emphasis, which hides `**Password:** value` and `__Password:__ value` from it. */
 function hasCredential(text: string): boolean {
-	return pathSensitive(text) || pathSensitive(text.replace(/[*`]/g, ""));
+	const plain = text.replace(/[*`]/g, "");
+	// Underscores inside a word, as in `api_key`, belong to the name.
+	return [text, plain, plain.replace(/(?<![A-Za-z0-9_])_+|_+(?![A-Za-z0-9_])/g, "")].some(pathSensitive);
 }
 
-function captureOne(reference: string, depth: 1 | 2, cwd: string, dir: string): { capture: Capture; text?: string } {
+function captureOne(reference: string, depth: 1 | 2, cwd: string, dir: string, limit: number): { capture: Capture; text?: string; read?: number } {
 	const capture: Capture = { reference, depth, status: "unresolved" };
 	const path = absolute(reference, cwd);
 	if (!path) return { capture };
@@ -135,18 +150,19 @@ function captureOne(reference: string, depth: 1 | 2, cwd: string, dir: string): 
 		const real = realpathSync(path);
 		// A link named like a brief must not make this read something else.
 		if (!isBrief(real)) return { capture };
-		fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		fd = openSync(real, READ_ONLY);
 		const st = fstatSync(fd);
 		if (!st.isFile()) return { capture };
-		const content = readUpTo(fd, MAX_BYTES + 1);
-		if (content.length > MAX_BYTES) return { capture: { ...capture, status: "too-large", bytes: st.size } };
+		if (st.size > limit) return { capture: { ...capture, status: "too-large", bytes: st.size } };
+		const content = readUpTo(fd, limit + 1);
+		if (content.length > limit) return { capture: { ...capture, status: "too-large", bytes: st.size } };
 		capture.bytes = content.length;
 		const text = content.toString("utf8");
 		// Neither copy nor hash: the hash of a short secret can be guessed.
-		if (hasCredential(text)) return { capture: { ...capture, status: "withheld" } };
+		if (hasCredential(text)) return { capture: { ...capture, status: "withheld" }, read: content.length };
 		const sha256 = createHash("sha256").update(content).digest("hex");
 		store(dir, sha256, content);
-		return { capture: { ...capture, status: "captured", sha256 }, text };
+		return { capture: { ...capture, status: "captured", sha256 }, text, read: content.length };
 	} catch (e) {
 		const missing = ["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "");
 		return { capture: { ...capture, status: missing ? "missing" : "error" } };
@@ -158,11 +174,13 @@ export function captureBriefs(prompt: string, cwd: string, dir = captureDir()): 
 	const first = briefReferences(delegatedTask(prompt));
 	if (!first.length) return undefined;
 	const captures: Capture[] = [], seen = new Set<string>(), second: string[] = [];
+	let left = MAX_TOTAL_BYTES;
 	const add = (reference: string, depth: 1 | 2) => {
 		const key = absolute(reference, cwd) ?? reference;
 		if (seen.has(key)) return;
 		seen.add(key);
-		const { capture, text } = captureOne(reference, depth, cwd, dir);
+		const { capture, text, read = 0 } = captureOne(reference, depth, cwd, dir, Math.min(MAX_BYTES, left));
+		left -= read;
 		captures.push(capture);
 		if (text !== undefined && depth === 1) second.push(...briefReferences(text, 2));
 	};
