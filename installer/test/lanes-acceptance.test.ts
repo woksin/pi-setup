@@ -62,6 +62,8 @@ esac`);
     lanes(1, "idle-check"); assert.match(lanes(1, "resume-check").stdout, /MISSING watch:/);
     const configBefore = readFileSync(join(root, "lanes.json"), "utf8");
     lanes(3, "nudge", "L1", "hi");
+    // Close refuses removal unless every listed pi can be inspected; the host's table may hold short-lived ones from parallel tests.
+    stub("ps", `[ "$*" = "-axo pid=,comm=" ] && { echo '1 init'; exit 0; }\nexec /bin/ps "$@"`);
     const close = lanes(0, "close", "L2", "--reassign-to", "L1", "--reason", "done", "--from", "L0");
     assert.match(readFileSync(join(root, "messages/status/L2.status"), "utf8"), /^closed reassigned-to L1/);
     const messages = join(root, "messages");
