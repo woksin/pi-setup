@@ -6,7 +6,7 @@ color: yellow
 model: openai-codex/gpt-6.2-sol
 thinking: high
 tools: read, bash, grep, find, ls, ext:pi-mcp-adapter
-extensions: [kill-guard, cratis-cli-guard, pi-mcp-adapter, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, pi-mcp-adapter, provider-fallback, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: true
 prompt_mode: append
 ---

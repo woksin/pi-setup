@@ -5,7 +5,7 @@ description: Implementation worker (Claude Opus 5.6, medium) for work where the 
 color: magenta
 model: anthropic/claude-opus-5-6
 thinking: medium
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask, pi-mcp-adapter]
 skills: false
 prompt_mode: replace
 ---

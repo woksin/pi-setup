@@ -5,7 +5,7 @@ description: Implementation worker (Claude Sonnet 5.6, medium) for well-specifie
 color: blue
 model: anthropic/claude-sonnet-5-6
 thinking: medium
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask, pi-mcp-adapter]
 skills: false
 prompt_mode: replace
 ---

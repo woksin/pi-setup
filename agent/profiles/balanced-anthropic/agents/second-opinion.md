@@ -6,7 +6,7 @@ color: purple
 model: anthropic/claude-opus-5-6
 thinking: high
 tools: read, bash, grep, find, ls
-extensions: [kill-guard, cratis-cli-guard, exact-model-guard, model-provenance, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, exact-model-guard, model-provenance, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: false
 prompt_mode: replace
 ---

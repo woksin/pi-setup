@@ -6,7 +6,7 @@ color: yellow
 model: anthropic/claude-sonnet-5-6
 thinking: medium
 tools: read, bash, grep, find, ls, ext:pi-mcp-adapter
-extensions: [kill-guard, cratis-cli-guard, pi-mcp-adapter, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, pi-mcp-adapter, provider-fallback, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: true
 prompt_mode: append
 ---

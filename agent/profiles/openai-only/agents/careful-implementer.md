@@ -5,7 +5,7 @@ description: Behaviour-preserving implementation worker for existing-code change
 color: cyan
 model: openai-codex/gpt-6.2-astra
 thinking: medium
-extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
+extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask, pi-mcp-adapter]
 skills: false
 prompt_mode: replace
 ---

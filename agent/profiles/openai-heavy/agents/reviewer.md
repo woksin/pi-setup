@@ -6,7 +6,7 @@ color: orange
 model: anthropic/claude-opus-5-6
 thinking: medium
 tools: read, bash, grep, find, ls
-extensions: [kill-guard, cratis-cli-guard, exact-model-guard, model-provenance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask]
+extensions: [kill-guard, cratis-cli-guard, exact-model-guard, model-provenance, cratis-rules, pi-context-budget, output-cap, subagent-cache, brief-capture, observation-mask]
 skills: false
 prompt_mode: replace
 ---

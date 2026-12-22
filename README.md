@@ -409,6 +409,7 @@ The lessons behind the global rules are in [docs/operating-lessons.md](docs/oper
 | `extensions/subagent-result-guard.ts` | Stops agents from re-reading a subagent result that was already delivered in full. |
 | `extensions/delegation-nudge.ts` | Main sessions only: after ~40 kB or 12 calls of direct reads/searches since the last Agent/SubagentWorkflow call, appends a one-line reminder to the tool result suggesting `Explore`/`ops`. Never blocks. Tuned in `efficiency.json` (`delegationNudge`); log in `logs/delegation-nudge.jsonl`. |
 | `extensions/output-cap.ts`, `extensions/observation-mask.ts` | Cap large tool output (full text goes to `.ai-work/tool-out/`) and mask old tool output in subagent context. Tuned in `efficiency.json`. |
+| `extensions/brief-capture.ts` | **Off by default.** Records which version of a brief or plan each subagent was started with: a copy named by its hash in `~/.pi/agent/brief-captures/`, and that hash in the subagent's session file. Turn it on with `mkdir -m 700 ~/.pi/agent/brief-captures`; delete the directory to turn it off and remove the copies. Copies unused for 60 days are removed, and a brief that contains a credential is not copied. |
 | `extensions/cache-retention.ts` | Defaults Anthropic prompt caching to the 1-hour tier. |
 | `extensions/cratis-cleanup-env.ts` | Sets `CRATIS_CLEANUP_NO_GH=1` so the Cratis worktree cleanup hook stops querying GitHub once per worktree; git-ancestry cleanup still runs. |
 | `extensions/ai-work-lifecycle.ts` | Integrates the `ai-work-lifecycle` task-output tool. |
