@@ -16,7 +16,7 @@
         "minProgress": 120000
       }
     },
-    "anthropic/claude-opus-5-5": {
+    "anthropic/claude-opus-5-6": {
       "main": {
         "soft": 200000,
         "handoff": 300000,

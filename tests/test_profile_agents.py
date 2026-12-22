@@ -33,11 +33,11 @@ class BalancedRouting(unittest.TestCase):
         groups = (
             ("anthropic/claude-haiku-5-5", "low", "Explore ops"),
             ("anthropic/claude-haiku-5-5", "medium", "scout slice-implementer"),
-            ("anthropic/claude-sonnet-5-5", "low", "grunt prose-editor"),
-            ("anthropic/claude-sonnet-5-5", "medium", "general-purpose careful-implementer doc-writer Plan"),
-            ("anthropic/claude-opus-5-5", "high", "planner"),
-            ("anthropic/claude-opus-5-5", "medium", "content-writer"),
-            ("anthropic/claude-opus-5-5", "medium", "opus-implementer reviewer"),
+            ("anthropic/claude-sonnet-5-6", "low", "grunt prose-editor"),
+            ("anthropic/claude-sonnet-5-6", "medium", "general-purpose careful-implementer doc-writer Plan"),
+            ("anthropic/claude-opus-5-6", "high", "planner"),
+            ("anthropic/claude-opus-5-6", "medium", "content-writer"),
+            ("anthropic/claude-opus-5-6", "medium", "opus-implementer reviewer"),
             ("openai-codex/gpt-6.2-sol", "high", "implementer sol-reviewer"),
             ("openai-codex/gpt-6.2-sol", "medium", "cleanup-steward cratis-cli"),
             ("openai-codex/gpt-6.2-astra", "high", "second-opinion"),
@@ -179,14 +179,14 @@ class LeanProfile(unittest.TestCase):
 
     def test_roles_and_independent_review_are_pinned(self):
         expected = {
-            "planner": ("anthropic/claude-sonnet-5-5", "medium"),
-            "Plan": ("anthropic/claude-sonnet-5-5", "medium"),
-            "general-purpose": ("anthropic/claude-sonnet-5-5", "medium"),
+            "planner": ("anthropic/claude-sonnet-5-6", "medium"),
+            "Plan": ("anthropic/claude-sonnet-5-6", "medium"),
+            "general-purpose": ("anthropic/claude-sonnet-5-6", "medium"),
             "ops": ("anthropic/claude-haiku-5-5", "low"),
             "scout": ("anthropic/claude-haiku-5-5", "medium"),
             "Explore": ("anthropic/claude-haiku-5-5", "low"),
             "implementer": ("openai-codex/gpt-6.2-sol", "high"),
-            "reviewer": ("anthropic/claude-opus-5-5", "medium"),
+            "reviewer": ("anthropic/claude-opus-5-6", "medium"),
         }
         for name, (model, thinking) in expected.items():
             with self.subTest(agent=name):
@@ -216,7 +216,7 @@ class LeanProfile(unittest.TestCase):
         chains = fallback["chains"]
         for targets in chains.values():
             self.assertFalse(any(target.startswith("kimi-coding/") for target in targets), targets)
-        ordered_targets = ["anthropic/claude-sonnet-5-5", "openai-codex/gpt-6.2-sol"]
+        ordered_targets = ["anthropic/claude-sonnet-5-6", "openai-codex/gpt-6.2-sol"]
         for model in ("kimi-coding/k3-256k", "kimi-coding/kimi-for-coding"):
             self.assertEqual(chains.get(model), ordered_targets, model)
         kimi_models = set()

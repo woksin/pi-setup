@@ -8,24 +8,24 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 - Effort is a spend dial more than a carefulness dial. On real monorepo changes, Opus 5.5 peaked at medium; higher effort produced larger diffs and more regressions. Use high/xhigh only for named hard reasoning.
 - GPT-6.2 Sol high is the default for bounded, test-gated implementation. In earlier VulcanBench runs GPT-6.1 Sol reached the correctness ceiling from high upward at low cost. Coding agents can overrun scope, so every brief must state scope, files, checks and stop conditions; unrelated failures are reported, not fixed.
 - Sonnet 5.5 low/medium had zero regressions across 100 real changes; use `careful-implementer` when preserving existing behaviour, UI or user-facing text matters, or tests are weak.
-- Opus 5.5 is the main orchestrator and judgement model; Opus leads source synthesis evidence, while Astra leads science and harder cross-file review evidence.
+- Opus 5.6 is the main orchestrator and judgement model; Opus leads source synthesis evidence, while Astra leads science and harder cross-file review evidence.
 
 ### Agent routing
-- `careful-implementer`: Claude Sonnet 5.5, medium
+- `careful-implementer`: Claude Sonnet 5.6, medium
 - `cleanup-steward`: GPT-6.2 Sol, medium
-- `content-writer`: Claude Opus 5.5, medium
+- `content-writer`: Claude Opus 5.6, medium
 - `cratis-cli`: GPT-6.2 Sol, medium
-- `doc-writer`: Claude Sonnet 5.5, medium
+- `doc-writer`: Claude Sonnet 5.6, medium
 - `Explore`: Claude Haiku 5.5, low (locating code and answering "where/how is X implemented" with file:line evidence; verify load-bearing claims; not for edits or review)
-- `general-purpose`: Claude Sonnet 5.5, medium
-- `grunt`: Claude Sonnet 5.5, low
+- `general-purpose`: Claude Sonnet 5.6, medium
+- `grunt`: Claude Sonnet 5.6, low
 - `implementer`: GPT-6.2 Sol, high
-- `opus-implementer`: Claude Opus 5.5, medium
+- `opus-implementer`: Claude Opus 5.6, medium
 - `ops`: Claude Haiku 5.5, low
-- `Plan`: Claude Sonnet 5.5, medium
-- `planner`: Claude Opus 5.5, high
-- `prose-editor`: Claude Sonnet 5.5, low
-- `reviewer`: Claude Opus 5.5, medium
+- `Plan`: Claude Sonnet 5.6, medium
+- `planner`: Claude Opus 5.6, high
+- `prose-editor`: Claude Sonnet 5.6, low
+- `reviewer`: Claude Opus 5.6, medium
 - `scout`: Claude Haiku 5.5, medium
 - `second-opinion`: GPT-6.2 Astra, high
 - `sol-reviewer`: GPT-6.2 Sol, high
@@ -34,7 +34,7 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 ### Usage
 - Event modeling, event sourcing and Screenplay: in repositories with the Cratis AI corpus installed (`cratis ai`, profile `cratis/screenplay`), follow the corpus skills (start with `cratis-screenplay-event-modeling`) and use its Screenplay Modeler, Reviewer and Renderer agents. Keep the independent review on the other provider (`reviewer`/`second-opinion`/`sol-reviewer`). `cratis prologue start`, Extractor runs, `prologue interpret` with an LLM configured, and `render --force` need explicit approval.
 
-- Main session recommendation: coordinator (L0 / repo orchestrator) Opus 5.5 medium; lane sessions (parallel workers started through `lanes`) Sonnet 5.5 medium unless the lane brief names a hard reason (open design question, hard concurrency/bug judgement); drop a lane back to Sonnet when the hard part is done. Raise to high only for difficult design/debugging, then lower it.
+- Main session recommendation: coordinator (L0 / repo orchestrator) Opus 5.6 medium; lane sessions (parallel workers started through `lanes`) Sonnet 5.6 medium unless the lane brief names a hard reason (open design question, hard concurrency/bug judgement); drop a lane back to Sonnet when the hard part is done. Raise to high only for difficult design/debugging, then lower it.
 - `slice-implementer` for one already-designed event-model slice or Screenplay MCP change with an exact validation gate; `implementer` for clear, testable work; `careful-implementer` for behaviour-preserving changes; `opus-implementer` only when the brief names the hard reason (the unresolved design question or hard-bug judgement). Default scoped changes (a named file set and check) to `careful-implementer`. Every brief names the build configuration to verify (e.g. Release, warnings as errors).
 - Plan, then implement: only when more than three implementation files, cross-repository dependencies or a named unresolved design/behaviour question warrant it, run `planner` to write `<repo>/.ai-work/<task>/plan.md`; read it, resolve BLOCKING questions, then hand the plan to the cheaper implementer it recommends. Reuse a still-valid plan; never pair `planner` with `Plan`. Stronger user/repository planning requirements take precedence. After accepting the plan, pass a 1–3 sentence approach summary as `issue_work update plan=...` (or on claim). The planner is read-only apart from that one file.
 - `cleanup-steward` performs post-work inventory and only explicitly authorised, safety-checked cleanup.

@@ -1,9 +1,9 @@
 ---
 name: careful-implementer
 display_name: Careful implementer
-description: Behaviour-preserving implementation worker (Claude Sonnet 5.5, medium) for existing-code changes where regressions, weak tests, UI behaviour or user-facing text matter. Use for well-scoped bug fixes and changes that must keep everything else intact.
+description: Behaviour-preserving implementation worker (Claude Sonnet 5.6, medium) for existing-code changes where regressions, weak tests, UI behaviour or user-facing text matter. Use for well-scoped bug fixes and changes that must keep everything else intact.
 color: cyan
-model: anthropic/claude-sonnet-5-5
+model: anthropic/claude-sonnet-5-6
 thinking: medium
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, cratis-hooks, cratis-path-guidance, cratis-rules, pi-context-budget, output-cap, subagent-cache, observation-mask, pi-mcp-adapter]
 skills: false

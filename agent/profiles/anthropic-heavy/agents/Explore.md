@@ -5,7 +5,7 @@ description: 'Fast read-only search agent (it reads the relevant files and retur
 tools: read, bash, grep, find, ls
 extensions: [kill-guard, cratis-cli-guard, provider-fallback, pi-context-budget, output-cap, subagent-cache, observation-mask]
 skills: false
-model: anthropic/claude-sonnet-5-5
+model: anthropic/claude-sonnet-5-6
 thinking: low
 prompt_mode: replace
 ---

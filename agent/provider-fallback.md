@@ -2,7 +2,7 @@
 
 `provider-fallback.json` controls equivalents/chains and provider limits. Provider limit marks live in `.provider-limits.json` beside the agent config. Automatic expiry restores the remembered original model unless `restoreWhenExpired` is false.
 
-The GPT-6.2 Sol and Astra pairs already cover the `balanced` profile and shared defaults. Keep legacy Codex pairs for other profiles and models still listed by the registry; those pairs are not the primary routes for those Claude models. The opt-in `kimi-heavy` profile can fall back from `kimi-coding/k3-256k` or `kimi-coding/kimi-for-coding` to Claude Sonnet 5.5, then GPT-6.2 Sol if Sonnet is limited. These are one-way chains: Claude and OpenAI pairs do not send sessions into Kimi. Kimi rate and quota text is recognized as a limit, not an outage. The installer seeds `provider-fallback.json` only if absent, so existing installs need a deliberate merge of the new defaults; preserve unrelated local settings.
+The GPT-6.2 Sol and Astra pairs already cover the `balanced` profile and shared defaults. Keep legacy Codex pairs for other profiles and models still listed by the registry; those pairs are not the primary routes for those Claude models. The opt-in `kimi-heavy` profile can fall back from `kimi-coding/k3-256k` or `kimi-coding/kimi-for-coding` to Claude Sonnet 5.6, then GPT-6.2 Sol if Sonnet is limited. These are one-way chains: Claude and OpenAI pairs do not send sessions into Kimi. Kimi rate and quota text is recognized as a limit, not an outage. The installer seeds `provider-fallback.json` only if absent, so existing installs need a deliberate merge of the new defaults; preserve unrelated local settings.
 
 ## Mark cap and recheck
 

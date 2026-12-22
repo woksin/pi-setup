@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 1d19d2c9d19d7c6a50b9ccd6ddc6d7e62b1da3f820951a8f149e39b3f204c38b
+// pi-setup-source-sha256: 99e4e68ec3deaa6637cdc348a6c16b0f8a6239f94dae948b8d133f78dac1b0f4
 
 // src/lanes/cli.ts
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -4430,8 +4430,8 @@ function nativeSpawn(exe, args, options) {
     child.kill(signal);
   } };
 }
-var DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-5";
-var DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-5";
+var DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-6";
+var DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-6";
 async function run(id, opts, c, root, ctx, beforeLaunch) {
   const target = laneTarget(id, c, root, ctx);
   if (target.lane?.retired) throw new Error(`lane ${id} is retired; add a fresh lane instead`);

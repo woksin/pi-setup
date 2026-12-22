@@ -7,33 +7,33 @@ Delegate by agent type; each type pins its own model and thinking level. Never p
 ### Evidence-based defaults (October 2026)
 - Effort is a spend dial more than a carefulness dial. On real monorepo changes, Opus 5.5 peaked at medium; higher effort produced larger diffs and more regressions. Use high/xhigh only for named hard reasoning.
 - Sonnet 5.5 low/medium had zero regressions across 100 real changes; it is the default worker for bounded, test-gated implementation. Every brief must state scope, files, checks and stop conditions; use `careful-implementer` when preserving existing behaviour, UI or user-facing text matters, or tests are weak.
-- Opus 5.5 is the main orchestrator and judgement model; Opus leads source synthesis evidence.
+- Opus 5.6 is the main orchestrator and judgement model; Opus leads source synthesis evidence.
 
 ### Agent routing
-- `careful-implementer`: Claude Sonnet 5.5, medium
-- `cleanup-steward`: Claude Sonnet 5.5, medium
-- `content-writer`: Claude Opus 5.5, medium
-- `cratis-cli`: Claude Sonnet 5.5, medium
-- `doc-writer`: Claude Sonnet 5.5, medium
+- `careful-implementer`: Claude Sonnet 5.6, medium
+- `cleanup-steward`: Claude Sonnet 5.6, medium
+- `content-writer`: Claude Opus 5.6, medium
+- `cratis-cli`: Claude Sonnet 5.6, medium
+- `doc-writer`: Claude Sonnet 5.6, medium
 - `Explore`: Claude Haiku 5.5, low (locating code and answering "where/how is X implemented" with file:line evidence; verify load-bearing claims; not for edits or review)
-- `general-purpose`: Claude Sonnet 5.5, medium
-- `grunt`: Claude Sonnet 5.5, low
-- `implementer`: Claude Sonnet 5.5, medium
-- `opus-implementer`: Claude Opus 5.5, medium
+- `general-purpose`: Claude Sonnet 5.6, medium
+- `grunt`: Claude Sonnet 5.6, low
+- `implementer`: Claude Sonnet 5.6, medium
+- `opus-implementer`: Claude Opus 5.6, medium
 - `ops`: Claude Haiku 5.5, low
-- `Plan`: Claude Opus 5.5, medium
-- `planner`: Claude Opus 5.5, high
-- `prose-editor`: Claude Sonnet 5.5, low
-- `reviewer`: Claude Opus 5.5, medium
-- `scout`: Claude Sonnet 5.5, medium
-- `second-opinion`: Claude Opus 5.5, high
-- `sol-reviewer`: Claude Sonnet 5.5, medium
+- `Plan`: Claude Opus 5.6, medium
+- `planner`: Claude Opus 5.6, high
+- `prose-editor`: Claude Sonnet 5.6, low
+- `reviewer`: Claude Opus 5.6, medium
+- `scout`: Claude Sonnet 5.6, medium
+- `second-opinion`: Claude Opus 5.6, high
+- `sol-reviewer`: Claude Sonnet 5.6, medium
 - `slice-implementer`: Claude Haiku 5.5, medium (single approved event-model slice or Screenplay MCP edit; validation required)
 
 ### Usage
 - Event modeling, event sourcing and Screenplay: in repositories with the Cratis AI corpus installed (`cratis ai`, profile `cratis/screenplay`), follow the corpus skills (start with `cratis-screenplay-event-modeling`) and use its Screenplay Modeler, Reviewer and Renderer agents. Keep the independent review on a different Claude model from the author (`reviewer`/`second-opinion`/`sol-reviewer`). `cratis prologue start`, Extractor runs, `prologue interpret` with an LLM configured, and `render --force` need explicit approval.
 
-- Main session: Opus 5.5 medium by default. Raise to high only for difficult design/debugging, then lower it.
+- Main session: Opus 5.6 medium by default. Raise to high only for difficult design/debugging, then lower it.
 - `slice-implementer` for one already-designed event-model slice or Screenplay MCP change with an exact validation gate; `implementer` for clear, testable work; `careful-implementer` for behaviour-preserving changes; `opus-implementer` only when the brief names the hard reason (the unresolved design question or hard-bug judgement). Default scoped changes (a named file set and check) to `careful-implementer`. Every brief names the build configuration to verify (e.g. Release, warnings as errors).
 - Plan, then implement: only when more than three implementation files, cross-repository dependencies or a named unresolved design/behaviour question warrant it, run `planner` to write `<repo>/.ai-work/<task>/plan.md`; read it, resolve BLOCKING questions, then hand the plan to the cheaper implementer it recommends. Reuse a still-valid plan; never pair `planner` with `Plan`. Stronger user/repository planning requirements take precedence. After accepting the plan, pass a 1–3 sentence approach summary as `issue_work update plan=...` (or on claim). The planner is read-only apart from that one file.
 - `cleanup-steward` performs post-work inventory and only explicitly authorised, safety-checked cleanup.

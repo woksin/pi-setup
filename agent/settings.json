@@ -1,12 +1,12 @@
 {
   "theme": "dark",
   "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-5-5",
+  "defaultModel": "claude-opus-5-6",
   "defaultThinkingLevel": "medium",
   "enabledModels": [
-    "anthropic/claude-opus-5-5",
+    "anthropic/claude-opus-5-6",
     "anthropic/claude-fable-5-2",
-    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-sonnet-5-6",
     "anthropic/claude-haiku-5-5",
     "openai-codex/gpt-6.2-sol",
     "openai-codex/gpt-6.2-astra",
@@ -39,11 +39,11 @@
   ],
   "hideThinkingBlock": true,
   "modelThinkingLevels": {
-    "anthropic/claude-opus-5-5": "medium",
+    "anthropic/claude-opus-5-6": "medium",
     "anthropic/claude-fable-5-2": "medium",
     "openai-codex/gpt-6.2-astra": "high",
     "openai-codex/gpt-6-luna": "low",
-    "anthropic/claude-sonnet-5-5": "medium",
+    "anthropic/claude-sonnet-5-6": "medium",
     "openai-codex/gpt-6.2-sol": "high",
     "openai-codex/gpt-6.1-terra": "medium"
   },

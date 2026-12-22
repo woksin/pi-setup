@@ -19,7 +19,7 @@ test("run holds lease through wrapper relaunch, forwards verified cancellation, 
   let spawned!: () => void; const ready = new Promise<void>(resolve => { spawned = resolve; });
   const signals: string[] = [];
   ctx.spawnInherited = (exe, args, options) => {
-    assert.equal(exe, "/fake/pi-session"); assert.deepEqual(args, ["--model", "anthropic/claude-opus-5-5", `@${join(ctx.home, c.coordinator.prompt)}`]);
+    assert.equal(exe, "/fake/pi-session"); assert.deepEqual(args, ["--model", "anthropic/claude-opus-5-6", `@${join(ctx.home, c.coordinator.prompt)}`]);
     assert.equal(options.cwd, ctx.home); assert.equal(options.env.PI_ORCH_ID, "L0"); assert.equal(options.env.KEEP, "yes"); assert.equal(options.env.PI_MCP_CONFIG_MODE, undefined);
     rows.push({ pid: 20, ppid: process.pid, start: "wrapper", pi: false });
     const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => { finish = resolve; });

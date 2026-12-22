@@ -53,8 +53,8 @@ test("validate rejects non-boolean approveProjectTrust and accepts absent", () =
 
 const modelOf = (args: string[]) => args[args.indexOf("--model") + 1];
 test("launch passes opus to the coordinator and sonnet to lanes by default", async () => {
-  assert.equal(modelOf((await launch(() => {}, false, "coordinator")).args), "anthropic/claude-opus-5-5");
-  assert.equal(modelOf((await launch(() => {}, false)).args), "anthropic/claude-sonnet-5-5");
+  assert.equal(modelOf((await launch(() => {}, false, "coordinator")).args), "anthropic/claude-opus-5-6");
+  assert.equal(modelOf((await launch(() => {}, false)).args), "anthropic/claude-sonnet-5-6");
 });
 test("launch model comes from lane.model, then launch.laneModel / launch.coordinatorModel", async () => {
   const set = (c: Config) => { c.launch.laneModel = "x/lane"; c.launch.coordinatorModel = "x/coord"; };

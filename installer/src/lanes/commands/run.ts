@@ -19,8 +19,8 @@ function nativeSpawn(exe: string, args: string[], options: { cwd: string; env: R
   });
   return { pid: child.pid ?? 0, done, signal: signal => { child.kill(signal); } };
 }
-const DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-5";
-const DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-5";
+const DEFAULT_COORDINATOR_MODEL = "anthropic/claude-opus-5-6";
+const DEFAULT_LANE_MODEL = "anthropic/claude-sonnet-5-6";
 /** The only actual Pi launcher. The lease spans the wrapper, including all relaunches. */
 export async function run(id: string, opts: Record<string, string>, c: Config, root: string, ctx: LanesCtx, beforeLaunch?: () => Promise<void>): Promise<number> {
   const target = laneTarget(id, c, root, ctx);

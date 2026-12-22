@@ -4,13 +4,13 @@
  * and reuses caller-carried full passing verdicts for identical committed scope.
  *
  * profile:begin summary
- * Full mode (default, balanced-anthropic profile): Claude Opus 5.5 (`reviewer`) and Claude Sonnet 5.5 (`sol-reviewer`)
+ * Full mode (default, balanced-anthropic profile): Claude Opus 5.6 (`reviewer`) and Claude Sonnet 5.6 (`sol-reviewer`)
  * review independently; each one's findings are then checked by the OTHER model,
  * which tries to refute them. Only findings that survive are reported as confirmed.
  * The Opus review runs at the reviewer agent's medium effort (Opus 5.5 medium >= xhigh, Oct 2026);
  * verification runs at each agent's default effort.
  *
- * Deep mode (`deep: true`): the second side uses Opus 5.5 high (`second-opinion`) instead of
+ * Deep mode (`deep: true`): the second side uses Opus 5.6 high (`second-opinion`) instead of
  * Sonnet, for both its review and its verification of Opus's findings. Reserve it for
  * security-sensitive, concurrency/algorithmic or large cross-cutting changes.
  * profile:end summary
@@ -27,7 +27,7 @@
  * for exploitable ones), never drop them. Added 2026-10-29 after GHSA-qr53-922q-xh7r slipped through review.
  *
  * Quick mode: one review by the provider that did NOT write the work, no verification:
- * GPT-6.2 Sol (`sol-reviewer`, high) for Claude-written work, Opus 5.5 (`reviewer`, medium)
+ * GPT-6.2 Sol (`sol-reviewer`, high) for Claude-written work, Opus 5.6 (`reviewer`, medium)
  * for GPT-written work.
  *
  * args: {
@@ -100,10 +100,10 @@
 export const meta = {
   name: 'review',
   // profile:begin meta
-  description: 'Two-model code/work review on Anthropic models (Opus 5.5 + Sonnet 5.5; Opus 5.5 high with deep: true); only blocking findings gate, verified by the other model',
+  description: 'Two-model code/work review on Anthropic models (Opus 5.6 + Sonnet 5.6; Opus 5.6 high with deep: true); only blocking findings gate, verified by the other model',
   whenToUse: 'Reviewing a diff, change set, document or plan before it is merged or published; pass author, round and full SHAs.',
   phases: [
-    { title: 'Review', detail: 'Opus 5.5 and Sonnet 5.5 (Opus 5.5 high in deep mode) review independently, plus a security lens from the non-author side' },
+    { title: 'Review', detail: 'Opus 5.6 and Sonnet 5.6 (Opus 5.6 high in deep mode) review independently, plus a security lens from the non-author side' },
     { title: 'Verify', detail: 'each finding is challenged by the other model' },
   ],
   // profile:end meta
@@ -112,27 +112,27 @@ export const meta = {
 // profile:begin routing
 // Pinned models, not provider labels. Keep synchronized with agent frontmatter.
 const AGENT_MODELS = {
-  reviewer: 'anthropic/claude-opus-5-5',
-  'sol-reviewer': 'anthropic/claude-sonnet-5-5',
-  'second-opinion': 'anthropic/claude-opus-5-5',
+  reviewer: 'anthropic/claude-opus-5-6',
+  'sol-reviewer': 'anthropic/claude-sonnet-5-6',
+  'second-opinion': 'anthropic/claude-opus-5-6',
 }
 // Review sides in lane order; the first side is the default author side. Lane, security and verify labels derive from the keys.
 const ROUTING = {
-  claude: { agentType: 'reviewer', name: 'Opus 5.5' },
-  gpt: { agentType: 'sol-reviewer', name: 'Sonnet 5.5' },
+  claude: { agentType: 'reviewer', name: 'Opus 5.6' },
+  gpt: { agentType: 'sol-reviewer', name: 'Sonnet 5.6' },
 }
 // Sides that run on a different agent in deep mode.
 const DEEP_ROUTING = {
-  gpt: { agentType: 'second-opinion', name: 'Opus 5.5 high' },
+  gpt: { agentType: 'second-opinion', name: 'Opus 5.6 high' },
 }
 const QUICK_ROUTING = {
-  claude: { agentType: 'reviewer', name: 'Opus 5.5' },
-  gpt: { agentType: 'sol-reviewer', name: 'Sonnet 5.5' },
+  claude: { agentType: 'reviewer', name: 'Opus 5.6' },
+  gpt: { agentType: 'sol-reviewer', name: 'Sonnet 5.6' },
 }
 // Accepted args.author values -> the side that wrote the work.
 const AUTHOR_SIDES = { claude: 'claude', gpt: 'gpt' }
 // Who checks `side`'s findings when the work was written by `author` (outside deep mode); null = always the other side.
-const SAME_AUTHOR_VERIFIER = { side: 'claude', author: 'gpt', agentType: 'second-opinion', name: 'Opus 5.5 high' }
+const SAME_AUTHOR_VERIFIER = { side: 'claude', author: 'gpt', agentType: 'second-opinion', name: 'Opus 5.6 high' }
 // profile:end routing
 
 // Validate everything before phase()/agent(), including stringified tool arguments.
