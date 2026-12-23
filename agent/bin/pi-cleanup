@@ -2543,9 +2543,13 @@ def plan_artifacts(ctx: Ctx, checkouts):
                     continue
                 if retained_reason(path) or ctx.snap.first_inside(path):
                     continue
+                try:
+                    size = os.lstat(path).st_blocks * 512
+                except OSError:
+                    continue  # the file vanished between the identity check and the size lookup
                 item["paths"].append(path)
                 item["identities"][path] = ident
-                item["size"] += os.lstat(path).st_blocks * 512
+                item["size"] += size
     if item["paths"]:
         item.update(action="run", reason=None)
     return item
