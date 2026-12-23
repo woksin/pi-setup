@@ -200,6 +200,26 @@ class AiWorkArtifactTests(ReclaimFixture):
         self.assertEqual([p.exists() for p in (changed, held, retained, ok)], [True, True, True, False])
         self.assertEqual(item['result']['skipped'], 3)
 
+    def test_file_that_vanishes_before_the_size_lookup_is_skipped(self):
+        stayed, vanished = self.make('stayed.trx', 5), self.make('vanished.trx', 5)
+        real_lstat = os.lstat
+        calls = []
+
+        def racing_lstat(path, *args, **kwargs):
+            if str(path) == str(vanished):
+                calls.append(path)
+                if len(calls) >= 2:  # the first call is reclaim_identity; the second is the size lookup
+                    raise FileNotFoundError(2, 'No such file or directory', str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(cleanup.os, 'lstat', side_effect=racing_lstat):
+            item = self.plan()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(item['paths'], [str(stayed)])
+        self.assertEqual(list(item['identities']), [str(stayed)])
+        self.assertEqual(item['action'], 'run')
+        self.assertGreater(item['size'], 0)
+
     def test_apply_refuses_a_path_swapped_for_a_symlink(self):
         victim = self.tmp / 'victim.trx'
         victim.write_text('precious')
