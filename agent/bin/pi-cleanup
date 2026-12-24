@@ -4001,7 +4001,7 @@ def main(argv=None):
             progress("checking docker state")
             ctx.docker_up = docker_running(notes)
             ctx.docker_unresponsive = any(note.startswith("docker unresponsive") for note in notes)
-        if not ctx.docker_up and not any(note.startswith("docker unresponsive") for note in notes):
+        if ctx.docker_up is False and not any(note.startswith("docker unresponsive") for note in notes):
             notes.append("docker is not running: docker step skipped, container mounts not checked")
 
         if need_fs:
@@ -4012,19 +4012,21 @@ def main(argv=None):
             by_path = {c.path: c for c in checkouts}
             ctx.roots = PathSet([c.path for c in checkouts])
             ctx.checkouts = checkouts
-            rep["discovered"] = {"total": len(checkouts), "main": sum(c.kind == "main" for c in checkouts),
-                                 "linked": sum(c.kind == "linked" for c in checkouts)}
-            progress(f"{len(checkouts)} checkouts")
             if ctx.docker_up:
                 progress("checking docker mounts")
                 ctx.mounts = PathSet(docker_mounts_all())
-
-        if "handoffs" in args.steps and not need_fs:
+        elif "handoffs" in args.steps or "bins" in args.steps:
             progress("discovering checkouts")
             checkouts = discover(roots, notes)
+
+        needs_checkouts = [s for s in args.steps if s in ("build", "worktrees", "handoffs", "bins")]
+        if needs_checkouts or need_fs:
+            rep["discovered"] = {"total": len(checkouts), "main": sum(c.kind == "main" for c in checkouts),
+                                 "linked": sum(c.kind == "linked" for c in checkouts)}
+            progress(f"{len(checkouts)} checkouts")
+            if needs_checkouts and not checkouts:
+                notes.append(f"no checkouts found, nothing examined by: {', '.join(needs_checkouts)}")
         if "bins" in args.steps and not args.scheduled:
-            if not need_fs and not checkouts:
-                checkouts = discover(roots, notes)
             def bin_probe(cmd, timeout=10):
                 rc, out, _ = run(cmd, timeout=timeout)
                 return out if rc == 0 else None

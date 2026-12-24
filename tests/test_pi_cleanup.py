@@ -368,6 +368,43 @@ class BinSweepScenarios(CleanupConfigTests):
         self.assertEqual(report['steps']['bins']['rows'][0]['action'], 'planned')
         self.assertTrue(self.output.exists())
 
+    def scheduled_bins_only_report(self, checkouts):
+        """Free space between the two thresholds reduces the scheduled run to the bin sweep."""
+        self.usage.return_value.free = 45 * 1024 ** 3
+        logs = self.home / 'logs'
+        paths = patch.multiple(cleanup, LOG_DIR=str(logs), LOG_FILE=str(logs / 'pi-cleanup.log'),
+                               LOCK_FILE=str(logs / 'lock'), DISCOVERY_CACHE=str(logs / 'discovery.json'),
+                               STATE_DIR=str(self.home / 'state'))
+        with paths, patch.object(cleanup, 'discover', return_value=checkouts), \
+             patch.object(cleanup, 'run', side_effect=lambda cmd, **kw: (0, self.probe(cmd, **kw), '')), \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cleanup.main(['--scheduled', '--if-free-below', '40', '--json',
+                                           '--roots', str(self.home / 'repos')]), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['steps_selected'], ['bins'])
+        self.assertEqual(report['discovered']['total'], len(checkouts))
+        return report, (logs / 'pi-cleanup.log').read_text()
+
+    def test_scheduled_bins_only_run_sweeps_discovered_checkouts(self):
+        report, log = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        self.assertEqual([row['action'] for row in report['steps']['bins']['rows']], ['cleared'])
+        self.assertIn(f'bins: {self.root.resolve()}: cleared', log)
+        self.assertNotIn('docker is not running', log)  # Docker is not probed in this mode.
+        self.assertNotIn('no checkouts found', log)
+        self.assertFalse(self.output.exists())
+        self.assertTrue(self.obj.exists())
+
+    def test_scheduled_bins_only_run_keeps_checkout_in_use(self):
+        self.lsof = None  # The open-file probe failed, so the checkout may be in use.
+        report, _ = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        self.assertEqual([row['action'] for row in report['steps']['bins']['rows']], ['skipped'])
+        self.assertTrue(self.output.exists())
+
+    def test_scheduled_run_logs_when_no_checkout_was_examined(self):
+        report, log = self.scheduled_bins_only_report([])
+        self.assertEqual(report['steps']['bins']['rows'], [])
+        self.assertIn('no checkouts found, nothing examined by: bins', log)
+
     def test_doctor_sample_estimate_is_suggest_only(self):
         from test_dev_doctor import doctor
         found = doctor.check_disk(self.probe, root=self.home / 'repos')
