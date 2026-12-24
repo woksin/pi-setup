@@ -677,6 +677,7 @@ class SnapshotFailureTests(RepoFixture):
         code, report, log = self.scheduled(['ok', 'timeout', 'ok'], 'worktrees,build,bins')
         self.assertTrue(self.wt.is_dir())
         self.assertFalse(self.output.exists())  # build passed its own check
+        self.assertEqual(self.snapshots.call_count, 4)  # first, worktrees (failed), build start, before delete
         self.assertEqual(code, 1)
         self.assertIn('step worktrees stopped', log)
         self.assertNotIn('step build stopped', log)
@@ -687,6 +688,7 @@ class SnapshotFailureTests(RepoFixture):
         self.assertTrue(self.output.exists())
         self.assertEqual(len(self.swept), 2)
         self.assertEqual(code, 1)
+        self.assertIn('first process snapshot failed', log)
         self.assertIn('step worktrees stopped', log)
         self.assertIn('step build stopped', log)
 
@@ -710,7 +712,8 @@ class SnapshotFailureTests(RepoFixture):
         self.assertEqual((code, self.snapshots.call_count), (0, 1))
 
     def test_unscheduled_apply_still_refuses_to_continue(self):
-        with patch.multiple(cleanup, LOG_DIR=str(self.tmp / 'logs'), LOCK_FILE=str(self.tmp / 'logs/lock')), \
+        with patch.multiple(cleanup, LOG_DIR=str(self.tmp / 'logs'), LOCK_FILE=str(self.tmp / 'logs/lock'),
+                            DISCOVERY_CACHE=str(self.tmp / 'logs/discovery.json'), STATE_DIR=str(self.tmp / 'state')), \
                 patch.object(cleanup, 'docker_running', return_value=False), \
                 patch.object(cleanup, 'take_snapshot', side_effect=cleanup.SnapshotError('timeout')), \
                 contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
