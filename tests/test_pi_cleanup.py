@@ -626,6 +626,100 @@ class WorktreeRemovalSafetyTests(RepoFixture):
         self.assertEqual((self.wt / '.ai-work/plan.md').read_text(), 'keep me\n')
 
 
+class SnapshotFailureTests(RepoFixture):
+    """A failed lsof stops only the scheduled step that needed it, and never frees anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.output = self.main / 'bin/app.dll'
+        self.output.parent.mkdir()
+        self.output.write_bytes(b'output')
+        self.swept = []
+
+    def scheduled(self, snapshots, steps='build,bins'):
+        """Run the scheduled path; `snapshots` holds one outcome per lsof snapshot, the last one repeats."""
+        outcomes = iter(snapshots)
+        last = [None]
+
+        def snapshot():
+            last[0] = next(outcomes, last[0])
+            if last[0] == 'timeout':
+                raise cleanup.SnapshotError('lsof failed (rc=124): timeout')
+            return cleanup.PathSet([])
+
+        def sweep(ctx, checkouts, probe):
+            self.swept += [c.path for c in checkouts]
+            return []
+        args = cleanup.parse_args(['--scheduled', '--json', '--roots', str(self.repos), '--idle-days', '0',
+                                   '--worktree-min-idle-days', '0'])
+        args.steps = steps.split(',')
+        logs = self.tmp / 'logs'
+        with patch.multiple(cleanup, LOG_DIR=str(logs), LOG_FILE=str(logs / 'pi-cleanup.log'),
+                            LOCK_FILE=str(logs / 'lock'), DISCOVERY_CACHE=str(logs / 'discovery.json'),
+                            STATE_DIR=str(self.tmp / 'state')), \
+                patch.dict(os.environ, PI_RETAIN_DIR=str(self.tmp / 'retain')), \
+                patch.object(cleanup, 'parse_args', return_value=args), \
+                patch.object(cleanup, 'docker_running', return_value=False), \
+                patch.object(cleanup, 'take_snapshot', side_effect=snapshot) as self.snapshots, \
+                patch.object(cleanup, 'scheduled_bins', side_effect=sweep), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cleanup.main([])
+        return code, json.loads(out.getvalue()), (logs / 'pi-cleanup.log').read_text()
+
+    def test_timeout_before_delete_stops_the_step_and_later_steps_still_run(self):
+        code, report, log = self.scheduled(['ok', 'timeout'])
+        self.assertEqual(sorted(self.swept), [str(self.main), str(self.wt)])
+        self.assertTrue(self.output.exists())
+        self.assertEqual(code, 1)
+        self.assertIn('ERROR: step build stopped, cannot determine what is in use: lsof failed (rc=124): timeout', log)
+
+    def test_timeout_keeps_worktree_and_next_step_takes_its_own_snapshot(self):
+        code, report, log = self.scheduled(['ok', 'timeout', 'ok'], 'worktrees,build,bins')
+        self.assertTrue(self.wt.is_dir())
+        self.assertFalse(self.output.exists())  # build passed its own check
+        self.assertEqual(code, 1)
+        self.assertIn('step worktrees stopped', log)
+        self.assertNotIn('step build stopped', log)
+
+    def test_timeout_of_first_snapshot_deletes_nothing_that_needs_it(self):
+        code, report, log = self.scheduled(['timeout'], 'worktrees,build,bins')
+        self.assertTrue(self.wt.is_dir())
+        self.assertTrue(self.output.exists())
+        self.assertEqual(len(self.swept), 2)
+        self.assertEqual(code, 1)
+        self.assertIn('step worktrees stopped', log)
+        self.assertIn('step build stopped', log)
+
+    def test_timeout_in_caches_keeps_the_partial_report(self):
+        def plan(ctx, checkouts, consume, items):
+            items.append({'name': 'yarn cache', 'action': 'run', 'result': 'ok'})
+            items.append({'name': 'pi session gzip', 'action': 'run', 'files': [], 'size': 0})
+            cleanup.take_snapshot()
+        with patch.object(cleanup, 'plan_caches', side_effect=plan):
+            code, report, log = self.scheduled(['ok', 'timeout'], 'caches,bins')
+        self.assertEqual([it['action'] for it in report['steps']['caches']['items']], ['run', 'skip'])
+        self.assertIn('caches/pi session gzip: skipped (process snapshot unavailable)', log)
+        self.assertEqual(len(self.swept), 2)
+        self.assertEqual(code, 1)
+        self.assertIn('step caches stopped', log)
+
+    def test_build_takes_no_snapshot_when_there_is_nothing_to_delete(self):
+        self.output.unlink()
+        self.output.parent.rmdir()
+        code, _, _ = self.scheduled(['ok', 'timeout'], 'build')
+        self.assertEqual((code, self.snapshots.call_count), (0, 1))
+
+    def test_unscheduled_apply_still_refuses_to_continue(self):
+        with patch.multiple(cleanup, LOG_DIR=str(self.tmp / 'logs'), LOCK_FILE=str(self.tmp / 'logs/lock')), \
+                patch.object(cleanup, 'docker_running', return_value=False), \
+                patch.object(cleanup, 'take_snapshot', side_effect=cleanup.SnapshotError('timeout')), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cleanup.main(['--apply', '--only', 'build', '--idle-days', '0', '--json',
+                                           '--roots', str(self.repos)]), 1)
+        self.assertIn('refusing to continue', json.loads(out.getvalue())['errors'][0])
+        self.assertTrue(self.output.exists())
+
+
 class InheritedGitEnvironmentTests(WorktreeRemovalSafetyTests):
     """Run the removal scenarios with GIT_DIR & co pointing at a decoy repo; the decoy must stay untouched."""
 
