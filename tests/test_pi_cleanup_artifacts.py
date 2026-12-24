@@ -690,10 +690,20 @@ class NugetTrimActiveTests(NugetFixture):
                 self.trim(scheduled, [referenced, stale])
                 self.assertEqual((referenced.exists(), stale.exists()), (True, False))
 
+    def test_downloaded_targeting_packs_are_kept(self):
+        kept = [self.version('app.ref', v, 10) for v in ('1.0.0', '2.0.0')]
+        stale = self.version('app.ref', '3.0.0', 10)
+        self.assets(json.dumps({'libraries': {}, 'project': {'frameworks': {'net10.0': {'downloadDependencies': [
+            {'name': 'App.Ref', 'version': '[1.0.0, 1.0.0];[2.0.0, 2.0.0]'}]}}}}))
+        self.trim(versions=[*kept, stale])
+        self.assertEqual([v.exists() for v in (*kept, stale)], [True, True, False])
+
     def test_unusable_reference_information_skips_the_trim(self):
         stale = self.version('pkg', '1.0.0', 10)
         cases = {'invalid json': '{', 'not an assets file': '[]', 'library without path':
-                 '{"libraries": {"A/1": {"type": "package"}}}', 'unreadable': None,
+                 '{"libraries": {"A/1": {"type": "package"}}}', 'open download range':
+                 '{"libraries": {}, "project": {"frameworks": {"net10.0": {"downloadDependencies": '
+                 '[{"name": "A", "version": "[1.0.0, )"}]}}}}', 'unreadable': None,
                  'out of time': None, 'incomplete discovery': None}
         for case, text in cases.items():
             with self.subTest(case=case):

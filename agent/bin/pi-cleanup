@@ -1503,8 +1503,17 @@ def nuget_interrupted(ctx):
 def nuget_asset_libraries(path):
     """Lowercase id/version of every package in a project.assets.json; raises when it is not one."""
     with open(path, encoding="utf-8-sig") as stream:
-        libraries = json.load(stream)["libraries"]
-    return {lib["path"].lower() for lib in libraries.values() if lib["type"] == "package"}
+        assets = json.load(stream)
+    found = {lib["path"].lower() for lib in assets["libraries"].values() if lib["type"] == "package"}
+    for framework in assets.get("project", {}).get("frameworks", {}).values():
+        # targeting, apphost and runtime packs: exact ranges, several joined by ";", not in libraries
+        for download in framework.get("downloadDependencies", []):
+            for version in download["version"].split(";"):
+                exact = re.fullmatch(r"\[([^,\s]+)(?:, *\1)?\]", version.strip())
+                if not exact:
+                    raise ValueError(f"unknown download version {version!r}")
+                found.add(f"{download['name']}/{exact[1]}".lower())
+    return found
 
 
 def nuget_assets_files(dp, dirs, files):
