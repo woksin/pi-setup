@@ -22,10 +22,13 @@ Usage: pi-cleanup [--apply] [--only STEPS] [--idle-days N] [--worktree-min-idle-
                      Effective worktree idle threshold = max(--idle-days, this value)
   --nuget-age-days N (alias --nuget-unused-days) remote-sourced NuGet global-packages versions
                      whose newest file mtime is older than N days are removed by the
-                     caches step (default 7; atime is ignored, it is unreliable on APFS); runs
-                     even while dotnet runs. The folder is $NUGET_PACKAGES, else `dotnet nuget
-                     locals global-packages`, else NuGet.Config, else ~/.nuget/packages.
-                     Versions with open files and local-feed versions are always kept
+                     caches step (default 7; atime is ignored, it is unreliable on APFS); waits
+                     while dotnet/MSBuild/VBCSCompiler or a pi-phase phase runs. The folder is
+                     $NUGET_PACKAGES, else `dotnet nuget locals global-packages`, else
+                     NuGet.Config, else ~/.nuget/packages.
+                     Versions with open files, local-feed versions and versions listed in
+                     the obj/project.assets.json of an existing checkout or worktree are
+                     always kept (checked when applying, so a dry run may list them)
   --nuget-unused-days-low N  the threshold while free space is below --if-free-below (default 1)
   --nuget-keep-versions N  the newest N versions of every package id are never removed
                      (default 0: unused versions are removed whatever their rank)
@@ -93,7 +96,10 @@ Steps
              https://api.nuget.org/ or https://pkgs.dev.azure.com/dnceng/ and that are
              unused for --nuget-age-days and not among the newest --nuget-keep-versions (default 0)
              (never local/file feeds; http-cache/temp clearing is skipped while a
-             dotnet/MSBuild/VBCSCompiler process runs); `yarn cache clean` and
+             dotnet/MSBuild/VBCSCompiler process runs; the packages trim re-checks that and
+             pi-phase while deleting and stops when busy, never deletes a package an
+             existing checkout's obj/project.assets.json lists, and is skipped when
+             that list cannot be fully built); `yarn cache clean` and
              `npm cache clean --force`; gzip in place of old, unopened pi session
              .jsonl files (never deleted); `git worktree prune` in every discovered
              repo (only drops admin entries whose directory is gone).
@@ -539,20 +545,27 @@ def discover_paths(roots, notes):
         if rc == 124:
             notes.append(f"discovery timed out under {root}; results incomplete")
             paths.update(cache.get(root, []))
+        if rc != 0:
+            DISCOVERY_GAPS.append(f"find under {root} {'timed out' if rc == 124 else f'failed (rc={rc})'}")
         cache[root] = sorted(paths)
         found.update(paths)
     write_discovery_cache(cache, notes)
     return found
 
 
+DISCOVERY_GAPS = []  # why the last discover() may have missed a checkout; empty = complete
+
+
 def discover(roots, notes):
     """Find git checkouts under roots (find -maxdepth 5, heavy output dirs pruned) plus
     every linked worktree of each discovered repo (which can live anywhere)."""
+    DISCOVERY_GAPS.clear()
     found = discover_paths(roots, notes)
     repos: dict = {}
     for d in sorted(found):
         gd = resolve_gitdir(d)
         if not gd:
+            DISCOVERY_GAPS.append(f"unreadable .git in {d}")
             continue
         repos.setdefault(common_dir(gd), []).append((d, gd))
 
@@ -568,6 +581,8 @@ def discover(roots, notes):
         for common, dirs, rc, out, err in ex.map(list_repo, list(repos.items())):
             if rc != 0:
                 notes.append(f"git worktree list failed for {dirs[0][0]}: {err.strip()[:100]}")
+                if os.path.isdir(common):  # an orphaned .git pointer has no other worktrees to miss
+                    DISCOVERY_GAPS.append(f"git worktree list failed for {dirs[0][0]}")
                 for d, gd in dirs:
                     linked = os.path.exists(os.path.join(gd, "commondir"))
                     checkouts.setdefault(d, Checkout(d, "linked" if linked else "main", gd, None))
@@ -703,6 +718,8 @@ class Ctx:
         self.checkouts = []  # discovered checkouts; empty = unknown, which switches the dev-image rule off
         self.deadline = None
         self.tmp_sweep = None
+        self.nuget_referenced = set()  # id/version that an existing checkout's assets file lists
+        self.nuget_checked = None  # monotonic time of the trim's last idle answer
         self.fetched = {}  # parent repo -> (rc, error) of this run's one fetch
 
     def items(self, items):
@@ -1467,6 +1484,80 @@ def nuget_busy_reason():
     if phases:
         return "pi-phase active: " + ",".join(sorted({str(phase["kind"]) for phase in phases}))
     return None
+
+
+NUGET_RECHECK_SECONDS = 2
+NUGET_REFERENCE_SECONDS = 7 * 60  # about three times a walk of 1.6M directories
+
+
+def nuget_interrupted(ctx):
+    """nuget_busy_reason() during a trim, asked again when the last idle answer has aged."""
+    if ctx.nuget_checked is None or time.monotonic() - ctx.nuget_checked >= NUGET_RECHECK_SECONDS:
+        reason = nuget_busy_reason()
+        if reason:
+            return reason
+        ctx.nuget_checked = time.monotonic()
+    return None
+
+
+def nuget_asset_libraries(path):
+    """Lowercase id/version of every package in a project.assets.json; raises when it is not one."""
+    with open(path, encoding="utf-8-sig") as stream:
+        assets = json.load(stream)
+    found = {lib["path"].lower() for lib in assets["libraries"].values() if lib["type"] == "package"}
+    for framework in assets.get("project", {}).get("frameworks", {}).values():
+        # targeting, apphost and runtime packs: exact ranges, several joined by ";", not in libraries
+        for download in framework.get("downloadDependencies", []):
+            for version in download["version"].split(";"):
+                exact = re.fullmatch(r"\[([^,\s]+)(?:, *\1)?\]", version.strip())
+                if not exact:
+                    raise ValueError(f"unknown download version {version!r}")
+                found.add(f"{download['name']}/{exact[1]}".lower())
+    return found
+
+
+def nuget_assets_files(dp, dirs, files):
+    """The obj/[<project>/]project.assets.json files that one os.walk() entry accounts for."""
+    name = "project.assets.json"
+    if name in files and "obj" in (os.path.basename(dp), os.path.basename(os.path.dirname(dp))):
+        yield os.path.join(dp, name)
+    linked = os.path.join(dp, "obj")  # os.walk does not descend into a symlinked obj
+    if "obj" in dirs and os.path.islink(linked) and os.path.exists(os.path.join(linked, name)):
+        yield os.path.join(linked, name)
+
+
+def nuget_referenced(ctx: Ctx):
+    """(packages referenced by any discovered checkout or linked worktree, None), or (None, why that
+    is not fully known). Bounded by NUGET_REFERENCE_SECONDS and the step deadline."""
+    gaps = DISCOVERY_GAPS + [f"root not available: {root}" for root in ctx.args.roots or DEFAULT_ROOTS
+                             if not os.path.isdir(os.path.expanduser(root))]
+    if gaps:
+        return None, "checkout discovery incomplete: " + gaps[0]
+    end = time.monotonic() + NUGET_REFERENCE_SECONDS
+    if ctx.deadline:
+        end = min(end, ctx.deadline.end)
+    roots = sorted({c.path for c in ctx.checkouts if os.path.isdir(c.path)})
+    nested = set(roots)  # walked on their own
+    referenced = set()
+
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError):  # a directory removed mid-walk references nothing
+            raise error
+
+    for done, root in enumerate(roots):
+        try:
+            for dp, dirs, files in os.walk(root, onerror=walk_error):
+                if time.monotonic() >= end:
+                    return None, f"referenced-package scan ran out of time after {done} of {len(roots)} checkouts"
+                dirs[:] = [d for d in dirs if d not in (".git", "node_modules") and os.path.join(dp, d) not in nested]
+                for path in nuget_assets_files(dp, dirs, files):
+                    try:
+                        referenced |= nuget_asset_libraries(path)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                        return None, f"cannot read {path} ({type(error).__name__})"
+        except OSError as error:
+            return None, f"cannot walk {error.filename or root} ({type(error).__name__})"
+    return referenced, None
 
 
 def docker_pressure(ctx: Ctx):
@@ -2793,11 +2884,16 @@ def apply_nuget_paths(ctx, it):
     for vd in ctx.items(it["paths"]):
         reason = retained_reason(vd)
         ok, _ = nuget_eligible(vd, cutoff, root_real)
-        if reason or not ok or nuget_held(ctx, vd):
+        referenced = "/".join(vd.split(os.sep)[-2:]).lower() in ctx.nuget_referenced
+        if reason or referenced or not ok or nuget_held(ctx, vd):
             res["skipped"] += 1
             if reason:
                 it.setdefault("retained", []).append({"path": vd, "reason": reason})
             continue
+        busy = nuget_interrupted(ctx)  # last, so the answer is as fresh as possible
+        if busy:
+            res["stopped"] = busy
+            return
         r = trash_remove(vd, cutoff)
         if r == "deleted":
             res["deleted"] += 1
@@ -2858,6 +2954,10 @@ def apply_scheduled_nuget(ctx, it):
             batch = {"paths": [vd], "recover_trash": False}
             check_cache_deadline()
             apply_nuget_paths(ctx, batch)
+            stopped = batch["result"].get("stopped")
+            if stopped:
+                it["result"]["stopped"] = stopped
+                break  # the cursor stays before this version
             it["paths"].append(vd)
             it["size"] += size
             for key, value in batch["result"].items():
@@ -2923,7 +3023,13 @@ def apply_caches(ctx: Ctx, plan):
             trim_busy = nuget_busy_reason()
             if trim_busy:
                 it.update(action="skip", reason=trim_busy + " (re-check before delete)")
-            elif it.get("scheduled_trim"):
+                continue
+            referenced, unknown = nuget_referenced(ctx)
+            if unknown:
+                it.update(action="skip", reason=unknown)
+                continue
+            ctx.nuget_referenced, ctx.nuget_checked = referenced, None
+            if it.get("scheduled_trim"):
                 apply_scheduled_nuget(ctx, it)
             else:
                 apply_nuget_paths(ctx, it)
@@ -3015,7 +3121,7 @@ def render_caches(plan, apply, out):
                          + (f"  (cache {human(it['size'])})" if it.get("size") else "")])
         elif it["name"] == "nuget packages trim":
             det = f"{len(it['paths'])} versions, {human(it.get('size') or 0)}" + (f"; {it['note']}" if it.get("note") else "")
-            rows.append([it["name"], (f"deleted {r['deleted']}, failed {r['failed']}" + (f", recovered {r['recovered']} trash dirs" if r.get('recovered') else "") if r else "would delete") if apply else "would delete", det])
+            rows.append([it["name"], (f"deleted {r['deleted']}, failed {r['failed']}" + (f", recovered {r['recovered']} trash dirs" if r.get('recovered') else "") + (f", stopped: {r['stopped']}" if r.get('stopped') else "") if r else "would delete") if apply else "would delete", det])
         elif "reclaim" in it:
             det = f"{len(it['paths'])} entries, {human(it.get('size') or 0)}"
             rows.append([it["name"], (f"deleted {r['deleted']}, skipped {r['skipped']}, failed {r['failed']}, removed {human(r['freed'])} apparent"
