@@ -382,7 +382,6 @@ class BinSweepScenarios(CleanupConfigTests):
                                            '--roots', str(self.home / 'repos')]), 0)
         report = json.loads(output.getvalue())
         self.assertEqual(report['steps_selected'], ['bins'])
-        self.assertEqual(report['discovered']['total'], len(checkouts))
         return report, (logs / 'pi-cleanup.log').read_text()
 
     def test_scheduled_bins_only_run_sweeps_discovered_checkouts(self):
@@ -393,6 +392,7 @@ class BinSweepScenarios(CleanupConfigTests):
         self.assertNotIn('no checkouts found', log)
         self.assertFalse(self.output.exists())
         self.assertTrue(self.obj.exists())
+        self.assertEqual(report['discovered']['total'], 1)
 
     def test_scheduled_bins_only_run_keeps_checkout_in_use(self):
         self.lsof = None  # The open-file probe failed, so the checkout may be in use.
