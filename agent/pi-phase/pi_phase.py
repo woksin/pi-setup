@@ -3455,21 +3455,33 @@ def reap_missing_worktree(path):
     try:
         info_path = path.with_suffix(".json")
         info = metadata(info_path)
-        if worktree_root_missing(info) and not worktree_lease_alive(path, info):
+        if (worktree_root_missing(info) or not info_path.exists()) and not worktree_lease_alive(path, info):
             clear_worktree_groups(path)
             info_path.unlink(missing_ok=True)
+            # Publishers create this folder while the lock is held. Without it, status can skip the lock.
+            try:
+                path.with_suffix(".groups").rmdir()
+            except OSError:
+                pass
     finally:
         os.close(fd)
 
 
 def worktree_status(state):
     owners = []
-    for path in sorted((state / "worktrees").glob("*.lock")):
+    try:
+        names = set(os.listdir(state / "worktrees"))
+    except FileNotFoundError:
+        names = set()
+    for path in sorted(state / "worktrees" / name for name in names if name.endswith(".lock")):
+        # A reaped worktree leaves only its lock file, so probing every one would grow with each worktree ever used.
+        if path.with_suffix(".json").name not in names and path.with_suffix(".groups").name not in names:
+            continue
         info = metadata(path.with_suffix(".json"))
         busy = readonly_busy(path)
         if busy or worktree_lease_alive(path, info):
             owners.append((info, not busy))
-        elif worktree_root_missing(info):
+        elif worktree_root_missing(info) or path.with_suffix(".json").name not in names:
             reap_missing_worktree(path)
     now = time.time()
     lines = []
