@@ -97,19 +97,20 @@ import time
 mode, pin_file, pi_phase, phase_parser, pressure_gib = sys.argv[1:]
 end = time.monotonic() + (10 if mode == 'pressure' else 45)
 RECENT_SECONDS = 2 * 3600
+PHASE_STATUS_SECONDS = 20  # launchd runs this at background priority, where the call can take far longer
 
 class CleanupBudgetExhausted(Exception):
     pass
 
-def command(cmd):
+def command(cmd, limit=10):
     remaining = end - time.monotonic()
     if remaining <= 0:
         raise CleanupBudgetExhausted
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=min(10, remaining))
+        p = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=min(limit, remaining))
         return p.stdout + p.stderr
     except subprocess.TimeoutExpired:
-        if remaining <= 10 or time.monotonic() >= end:
+        if remaining <= limit or time.monotonic() >= end:
             raise CleanupBudgetExhausted from None
         raise
 
@@ -121,9 +122,9 @@ def run(cmd):
 
 def phase_block_reason():
     try:
-        text = command([pi_phase, 'status'])
+        text = command([pi_phase, 'status', '--active'], PHASE_STATUS_SECONDS)
     except subprocess.TimeoutExpired:
-        return 'phase-status timed out'
+        return f'phase-status timed out after {PHASE_STATUS_SECONDS} s'
     except (OSError, subprocess.SubprocessError):
         return 'phase-status failed'
     except UnicodeError:
@@ -533,6 +534,15 @@ if [ "${PLANNED:-0}" != 1 ] && healthy; then
       0) ;;
       124) log "images: stopped (cleanup time budget exhausted)" ;;
       *) log "images: failed/timeout exit=$image_exit (guardian continues)" ;;
+    esac
+    # Say it once per streak when a slow phase status keeps image cleanup from running (about an hour of passes).
+    case "$image_actions" in
+      *'phase-status timed out'*)
+        misses=$(cat "$S/image-phase-timeouts" 2>/dev/null); case "$misses" in ''|*[!0-9]*) misses=0 ;; esac
+        misses=$((misses+1)); echo "$misses" > "$S/image-phase-timeouts"
+        [ "$misses" -ne 4 ] || { log "images: 4 passes in a row could not read the phase status"
+          announce images "docker-guardian: image cleanup has not run properly for 4 passes in a row, because pi-phase status is too slow. Unused Docker images are piling up."; } ;;
+      *) rm -f "$S/image-phase-timeouts" ;;
     esac
   fi
   # Independent timestamp: a missing/failed doctor never blocks guardian health/GC.

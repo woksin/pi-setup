@@ -189,7 +189,9 @@ elif a[0] == 'rmi':
 PY
   cat > "$T/home/.pi/agent/bin/pi-phase" <<'SH_PHASE'
 #!/bin/sh
+[ "$*" = 'status --active' ] || exit 2
 case "$IMAGE_TEST_NAME" in
+  slow-phase*) exec /bin/sleep 5 ;;
   integration) echo 'pi-phase: integration specs pid=1 cwd=/tmp elapsed=1s running' ;;
   unknown-phase) exit 1 ;;
   *) echo 'pi-phase: no active phases' ;;
@@ -197,6 +199,13 @@ esac
 SH_PHASE
   chmod +x "$T/bin/docker" "$T/home/.pi/agent/bin/pi-phase"
   local guardian=$G
+  echo 3 > "$T/state/image-phase-timeouts"
+  case "$name" in slow-phase-first) rm "$T/state/image-phase-timeouts" ;; slow-phase-fifth) echo 4 > "$T/state/image-phase-timeouts" ;; esac
+  if [ "${name#slow-phase}" != "$name" ]; then
+    mkdir -p "$T/guardian"; cp "$(dirname "$G")/phase_status.py" "$T/guardian/"
+    sed 's/^PHASE_STATUS_SECONDS = 20/PHASE_STATUS_SECONDS = 1/' "$G" > "$T/guardian/docker-guardian"
+    guardian="$T/guardian/docker-guardian"
+  fi
   if [ "$name" = image-before-doctor ]; then
     mkdir -p "$T/guardian"
     cp "$G" "$T/guardian/docker-guardian"
@@ -216,7 +225,12 @@ SH_DOCTOR
   got=$(cat "$T/actions")
   case "$name" in
     integration|unknown-phase|remote|disabled) ;;
-    *) if grep -q 'images: skipped' "$T/log"; then code=1; fi ;;
+    slow-phase*)
+      grep -q 'images: skipped (phase-status timed out after 1 s)' "$T/log" || code=1
+      warned=no; grep -q '4 passes in a row' "$T/log" && warned=yes
+      case "$name:$warned" in slow-phase-fourth:yes|slow-phase-first:no|slow-phase-fifth:no) ;; *) code=1 ;; esac ;;
+    *) [ ! -e "$T/state/image-phase-timeouts" ] || code=1
+       if grep -q 'images: skipped' "$T/log"; then code=1; fi ;;
   esac
   if [ "$name" = image-before-doctor ]; then
     [ "$(head -n 1 "$T/events")" = 'image inventory' ] && grep -q 'FUSE: browsers stopped after 5, investigate' "$T/log" || code=1
@@ -240,6 +254,9 @@ run_images recent ''
 run_images floating ''
 run_images integration ''
 run_images unknown-phase ''
+run_images slow-phase-first ''
+run_images slow-phase-fourth ''
+run_images slow-phase-fifth ''
 run_images remote ''
 run_images variants-preserved ''
 run_images variants-superseded 'example:20.11-alpine'
