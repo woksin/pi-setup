@@ -121,10 +121,15 @@ def run(cmd):
         return None
 
 def phase_block_reason():
+    out_of_time = time.monotonic() >= end
     try:
         text = command([pi_phase, 'status', '--active'], PHASE_STATUS_SECONDS)
     except subprocess.TimeoutExpired:
         return f'phase-status timed out after {PHASE_STATUS_SECONDS} s'
+    except CleanupBudgetExhausted:
+        if out_of_time:
+            raise  # Earlier steps used the budget; the status call never ran.
+        return 'phase-status timed out, cleanup time budget exhausted'
     except (OSError, subprocess.SubprocessError):
         return 'phase-status failed'
     except UnicodeError:
@@ -539,10 +544,10 @@ if [ "${PLANNED:-0}" != 1 ] && healthy; then
     case "$image_actions" in
       *'phase-status timed out'*)
         misses=$(cat "$S/image-phase-timeouts" 2>/dev/null); case "$misses" in ''|*[!0-9]*) misses=0 ;; esac
-        misses=$((misses+1)); echo "$misses" > "$S/image-phase-timeouts"
+        misses=$((10#$misses+1)); echo "$misses" > "$S/image-phase-timeouts"
         [ "$misses" -ne 4 ] || { log "images: 4 passes in a row could not read the phase status"
           announce images "docker-guardian: image cleanup has not run properly for 4 passes in a row, because pi-phase status is too slow. Unused Docker images are piling up."; } ;;
-      *) rm -f "$S/image-phase-timeouts" ;;
+      *) [ "$image_exit" -ne 0 ] || rm -f "$S/image-phase-timeouts" ;;  # a killed pass proves nothing
     esac
   fi
   # Independent timestamp: a missing/failed doctor never blocks guardian health/GC.
