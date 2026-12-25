@@ -385,6 +385,32 @@ while not (root/'escaped.started').exists(): time.sleep(.01)
         with patch.object(pi_phase, "group_alive", side_effect=lambda info: None if info else False):
             self.assertTrue(pi_phase.worktree_groups_alive(path, {}))
 
+    def test_status_probes_only_worktrees_with_a_record_or_groups(self):
+        gone, _, _ = pi_phase.worktree_paths(self.state, "/gone/reaped")
+        os.close(pi_phase.lock_file(gone))
+        gone.with_suffix(".groups").mkdir()  # left behind by versions that kept the empty folder
+        path, _ = self.hold()
+        with patch.object(pi_phase, "note") as note:
+            pi_phase.worktree_status(self.state)
+            self.assertFalse(gone.with_suffix(".groups").exists())
+            self.assertTrue(gone.exists())  # the inode stays, so claimants never split the lock
+            with patch.object(pi_phase, "readonly_busy", wraps=pi_phase.readonly_busy) as probe:
+                pi_phase.worktree_status(self.state)
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [path])
+        lines = [call.args[0] for call in note.call_args_list]
+        self.assertEqual(len([line for line in lines if "holder=external" in line]), 2)
+
+    def test_status_keeps_a_live_group_without_a_record(self):
+        path, _, _ = pi_phase.worktree_paths(self.state, "/gone/live")
+        os.close(pi_phase.lock_file(path))
+        group = path.with_suffix(".groups") / "nested.json"
+        group.parent.mkdir()
+        pi_phase.save(group, dict(token="t", pgid=os.getpgrp()))
+        with patch.object(pi_phase, "note") as note:
+            pi_phase.worktree_status(self.state)
+        self.assertTrue(group.exists())
+        self.assertIn("orphan-group", note.call_args.args[0])
+
     def test_status_preserves_phase_status_parser(self):
         a = self.phase("A")
         self.started("A")
