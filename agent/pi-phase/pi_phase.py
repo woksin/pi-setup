@@ -3458,7 +3458,8 @@ def reap_missing_worktree(path):
         if (worktree_root_missing(info) or not info_path.exists()) and not worktree_lease_alive(path, info):
             clear_worktree_groups(path)
             info_path.unlink(missing_ok=True)
-            # Publishers create this folder while the lock is held. Without it, status can skip the lock.
+            # Without this folder, status can skip the lock. Only a nested publisher whose outer phase died and whose
+            # worktree is gone could lose the folder between its mkdir and save; it then fails before it starts.
             try:
                 path.with_suffix(".groups").rmdir()
             except OSError:
