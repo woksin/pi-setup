@@ -10,6 +10,7 @@ Requires Python **3.9 or newer** on macOS or Linux, with `ps` on PATH. Python bu
 ~/.pi/agent/bin/pi-phase run --kind test --label 'unit tests' \
   --timeout 300 --queue-timeout 120 -- dotnet test Tests.csproj -c Release --no-build
 ~/.pi/agent/bin/pi-phase status
+~/.pi/agent/bin/pi-phase status --active   # running phases only, without the queue or the slower worktree lock scan
 ```
 
 Pack and restore are build phases: use `--kind build` for `dotnet pack` and `dotnet restore`. Wrap local-package scripts the same way; the dotnet shim applies inside the script:

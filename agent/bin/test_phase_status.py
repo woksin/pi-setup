@@ -87,6 +87,27 @@ class FormatterDriftTests(unittest.TestCase):
         self.assertEqual(phases[0]["cwd"], CWD)
         return phases[0]
 
+    def test_active_only_prints_the_phases_without_the_slow_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            for running in (False, True):
+                fd = pi_phase.lock_file(state / "integration-0.lock") if running else None
+                if running:
+                    pi_phase.save(state / "integration-0.json", dict(token="t", kind="integration", label="l", cwd=CWD,
+                                                                     pid=os.getpid(), pgid=os.getpid()))
+                try:
+                    out = io.StringIO()
+                    with patch.object(pi_phase, "worktree_status", side_effect=AssertionError("slow scan")), \
+                            redirect_stdout(out):
+                        code = pi_phase.main(["status", "--active"], state=state, configuration=Path(tmp) / "config.json")
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                self.assertEqual(code, 0)
+                self.assertEqual([p["kind"] for p in phase_status.active_phases(out.getvalue())],
+                                 ["integration"] if running else [])
+
     def test_running(self):
         me = os.getpid()
         text = self.render(dict(pid=me, pgid=me), True, {me: (1, me, "S")})

@@ -4483,7 +4483,7 @@ def host_budget_status(cpu, units, light):
     note(f"host budget: {cpu.mode} {units}/{ceiling} units; light={light}/1")
 
 
-def status(state, configuration=CONFIG):
+def status(state, configuration=CONFIG, active_only=False):
     settings = config(configuration)
     options = settings.options
     cap = options["max_high"]
@@ -4491,6 +4491,9 @@ def status(state, configuration=CONFIG):
     cpu = CpuBudget(CPU_BUDGET_DEFAULTS | options["cpu_budget"], options["msbuild_max_cpu"])
     show_budget = cpu.mode != "off" or options["memory_guard"]["mode"] != "off"
     if not state.exists():
+        if active_only:
+            note("no active phases")
+            return 0
         memory_status(settings)
         note("no active phases")
         note(f"fast=0/{fast_slots} queued=0")
@@ -4555,6 +4558,8 @@ def status(state, configuration=CONFIG):
              f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}")
     if not seen:
         note("no active phases")
+    if active_only:
+        return 0
     now = time.time()
     for rank, waiter in enumerate(waiters, 1):
         age = max(0, int(now - waiter["enqueued"]))
@@ -5493,7 +5498,9 @@ def main(argv=None, *, state=None, configuration=None):
     parser = PhaseParser(description="Bounded, cooperative local phase runner",
                                      formatter_class=argparse.RawDescriptionHelpFormatter, epilog=HELP_EPILOG)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("status", help="show leases, queue and priority grant (never command arguments)")
+    status_parser = commands.add_parser("status", help="show leases, queue and priority grant (never command arguments)")
+    status_parser.add_argument("--active", action="store_true",
+                               help="show running phases only; skips the queue and the slower worktree lock scan")
     reprioritizing = commands.add_parser("reprioritize", help="change an owned queued waiter's priority in place")
     reprioritizing.add_argument("target", metavar="pid|label", help="exact pid or unique label owned by your uid")
     reprioritizing.add_argument("--priority", choices=tuple(PRIORITIES), required=True)
@@ -5600,7 +5607,7 @@ def main(argv=None, *, state=None, configuration=None):
         if args.action == "wait":
             return wait_eta(state, configuration, args.kind, args)
         if args.action == "status":
-            return status(state, configuration)
+            return status(state, configuration, active_only=args.active)
         if args.action == "grant-priority":
             return grant_priority(state, args.uses, args.minutes)
         if args.action == "revoke-priority":
