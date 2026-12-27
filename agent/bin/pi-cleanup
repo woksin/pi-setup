@@ -826,6 +826,8 @@ def plan_build(ctx: Ctx, checkouts, queued: set):
 
 def apply_build(ctx: Ctx, rows, by_path):
     """Delete planned dirs after a fresh snapshot and a per-root ACTIVE re-check."""
+    if not any(d["action"] == "delete" for row in rows for d in row["dirs"]):
+        return
     ctx.snap = take_snapshot()
     jobs = []
     for row in rows:
@@ -3846,43 +3848,57 @@ def scheduled_steps(ctx, checkouts, notes, rep):
     for name in ("worktrees", "build", "docker", "caches", "handoffs", "bins"):
         if name not in ctx.args.steps:
             continue
-        if name == "caches":
-            caches_plan = apply_cache_step(ctx, checkouts, rep)
-            continue
-        ctx.deadline = StepDeadline(name, getattr(ctx.args, name + "_step_seconds"), notes)
-        progress(f"{name}: starting scheduled step")
-        if name == "worktrees":
-            for checkout in ctx.items(c for c in checkouts if c.kind == "linked"):
-                rows = plan_worktrees(ctx, [checkout], notes)
+        try:
+            if name in ("worktrees", "build", "caches") and ctx.snap is None:
+                ctx.snap = take_snapshot()
+            if name == "caches":
+                caches_plan = apply_cache_step(ctx, checkouts, rep)
+                continue
+            ctx.deadline = StepDeadline(name, getattr(ctx.args, name + "_step_seconds"), notes)
+            progress(f"{name}: starting scheduled step")
+            if name == "worktrees":
+                for checkout in ctx.items(c for c in checkouts if c.kind == "linked"):
+                    rows = plan_worktrees(ctx, [checkout], notes)
+                    if ctx.ready():
+                        measure_sizes(rows)
+                    failed = apply_worktrees(ctx, rows, by_path)
+                    wt_rows.extend(rows)
+                    queued.update(r["path"] for r in rows if r["action"] in ("remove", "removed"))
+                    if failed:
+                        rep["errors"].append(f"worktree removal failed, worktree processing stopped: {failed['path']}: {failed['result']}")
+                        break
+            elif name == "build":
+                ordered = rotation_order("build", checkouts, key=lambda c: c.path)
+                for checkout in ctx.items(ordered):
+                    row = plan_root_build(ctx, checkout, queued)
+                    apply_build(ctx, [row], by_path)
+                    build_rows.append(row)
+                    rotation_advance("build", checkout.path, notes)
+            elif name == "docker":
                 if ctx.ready():
-                    measure_sizes(rows)
-                failed = apply_worktrees(ctx, rows, by_path)
-                wt_rows.extend(rows)
-                queued.update(r["path"] for r in rows if r["action"] in ("remove", "removed"))
-                if failed:
-                    rep["errors"].append(f"worktree removal failed, worktree processing stopped: {failed['path']}: {failed['result']}")
-                    break
-        elif name == "build":
-            ordered = rotation_order("build", checkouts, key=lambda c: c.path)
-            for checkout in ctx.items(ordered):
-                row = plan_root_build(ctx, checkout, queued)
-                apply_build(ctx, [row], by_path)
-                build_rows.append(row)
-                rotation_advance("build", checkout.path, notes)
-        elif name == "docker":
-            if ctx.ready():
-                docker_plan = plan_docker(ctx)
-                apply_docker(ctx, docker_plan)
-        elif name == "handoffs":
-            rep["steps"]["handoffs"] = plan = plan_handoffs(ctx, checkouts)
-            apply_handoffs(ctx, plan)
-        else:
-            def probe(cmd, timeout=10):
-                rc, out, _ = run(cmd, timeout=timeout)
-                return out if rc == 0 else None
-            rep["steps"]["bins"] = {"rows": scheduled_bins(ctx, checkouts, probe)}
-        ctx.deadline.ready()
-        progress(f"{name}: scheduled step done")
+                    docker_plan = plan_docker(ctx)
+                    apply_docker(ctx, docker_plan)
+            elif name == "handoffs":
+                rep["steps"]["handoffs"] = plan = plan_handoffs(ctx, checkouts)
+                apply_handoffs(ctx, plan)
+            else:
+                def probe(cmd, timeout=10):
+                    rc, out, _ = run(cmd, timeout=timeout)
+                    return out if rc == 0 else None
+                rep["steps"]["bins"] = {"rows": scheduled_bins(ctx, checkouts, probe)}
+            ctx.deadline.ready()
+            progress(f"{name}: scheduled step done")
+        except SnapshotError as error:
+            # Unknown is never free: this step stops, and the failed evidence is dropped so
+            # that every later step has to pass its own check.
+            ctx.snap = None
+            rep["errors"].append(f"step {name} stopped, cannot determine what is in use: {error}")
+            if name == "caches":
+                caches_plan = rep["steps"].get("caches")
+                for item in (caches_plan or {}).get("items", []):
+                    if item["action"] == "run" and item.get("result") is None:
+                        item.update(action="skip", reason="process snapshot unavailable")
+            progress(f"{name}: stopped (no process snapshot)")
     ctx.deadline = None
     return wt_rows, build_rows, docker_plan, caches_plan
 
@@ -4006,7 +4022,13 @@ def main(argv=None):
 
         if need_fs:
             progress("lsof snapshot")
-            ctx.snap = take_snapshot()
+            try:
+                ctx.snap = take_snapshot()
+            except SnapshotError as e:
+                if not args.scheduled:
+                    raise
+                ctx.snap = None  # unknown: each scheduled step that needs it takes its own or stops
+                notes.append(f"first process snapshot failed, steps that need one retry it: {e}")
             progress("discovering checkouts")
             checkouts = discover(roots, notes)
             by_path = {c.path: c for c in checkouts}
