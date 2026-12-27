@@ -186,7 +186,7 @@ class ScheduledDeadlineTests(unittest.TestCase):
         for name in ("first", "second"):
             (self.root / name).mkdir()
 
-        def sweep(_roots, _probe, _apply, budget):
+        def sweep(_roots, _probe, _apply, **_options):
             for path in (self.root / "first", self.root / "second"):
                 namespace["delete_candidate"](path, remove)
             return []

@@ -70,7 +70,9 @@ class BinSweepScenarios(CleanupConfigTests):
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True, capture_output=True, env=self.genv)
         self.lsof = ''
         self.phase = 'pi-phase: no active phases\n'
-        self.mounts = 'not running'  # or a list of bind-mount sources, or None when Docker cannot list them
+        self.mounts = []  # bind-mount sources of the only container
+        self.docker_ps = 0, 'container\n', ''
+        self.docker_inspect = None  # a full answer, instead of the one built from self.mounts
         self.free = patch.object(cleanup.shutil, 'disk_usage')
         self.usage = self.free.start()
         self.usage.return_value.free = 30 * 1024 ** 3
@@ -172,9 +174,9 @@ class BinSweepScenarios(CleanupConfigTests):
         ctx.deadline = cleanup.StepDeadline('bins', 3600, [])
         answers = iter(ready)
         ctx.ready = lambda: next(answers, False)
-        ctx.docker_up = False
         checkouts = [type('C', (), {'path': str(r), 'exists': True})() for r in roots]
-        return cleanup.scheduled_bins(ctx, checkouts, self.probe)
+        with patch.object(cleanup, 'run', side_effect=self.run_command):
+            return cleanup.scheduled_bins(ctx, checkouts, self.probe)
 
     def test_deadline_mid_root_keeps_the_partial_cleared_row(self):
         other = self.second_bin(self.root)
@@ -373,11 +375,10 @@ class BinSweepScenarios(CleanupConfigTests):
     def run_command(self, cmd, **kwargs):
         if cmd[0] != 'docker':
             return 0, self.probe(cmd, **kwargs), ''
-        if self.mounts == 'not running':
-            return 1, '', 'Cannot connect to the Docker daemon'
         if cmd[1] == 'ps':
-            return (1, '', 'timeout') if self.mounts is None else (0, 'container\n', '')
-        return 0, '\n'.join(self.mounts) + '\n' if cmd[1] == 'inspect' else '29.0.0\n', ''
+            return self.docker_ps
+        self.assertEqual(cmd[1], 'inspect')
+        return self.docker_inspect or (0, json.dumps([{'Type': 'bind', 'Source': m} for m in self.mounts]) + '\n', '')
 
     def scheduled_bins_only_report(self, checkouts):
         """Free space between the two thresholds reduces the scheduled run to the bin sweep."""
@@ -412,15 +413,46 @@ class BinSweepScenarios(CleanupConfigTests):
         self.assertTrue(self.output.exists())
 
     def test_scheduled_bins_only_run_keeps_container_mounts(self):
-        for mounts, reason in (([str(self.bin)], 'container bind mount'),
-                               ([str(self.root)], 'container bind mount'), (None, 'container mounts unknown')):
-            with self.subTest(mounts=mounts):
-                self.mounts = mounts
-                report, _ = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
-                row = report['steps']['bins']['rows'][0]
-                self.assertEqual((row['action'], row['bytes_freed']), ('skipped', 0))
-                self.assertIn(reason, row['reason'])
-                self.assertTrue(self.output.exists())
+        for mount in (self.output, self.bin, self.root, '/'):
+            with self.subTest(mount=mount):
+                self.mounts = [str(mount)]
+                self.assert_bins_kept('container bind mount')
+
+    def assert_bins_kept(self, reason):
+        report, _ = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        row = report['steps']['bins']['rows'][0]
+        self.assertEqual((row['action'], row['bytes_freed']), ('skipped', 0))
+        self.assertIn(reason, row['reason'])
+        self.assertTrue(self.output.exists())
+
+    def test_scheduled_bins_only_run_keeps_everything_when_mounts_are_unknown(self):
+        for answer in ((124, '', 'timeout'), (1, '', 'permission denied while trying to connect to the docker API')):
+            with self.subTest(ps=answer), patch.object(self, 'docker_ps', answer):
+                self.assert_bins_kept('container mounts unknown')
+        for answer in ((1, '[]\n', 'No such object'), (0, '', ''), (0, '<no value>\n', ''), (0, '[]\n[]\n', ''),
+                       (0, '[{"Type": "bind"}]\n', ''), (0, '{"a": 1}\n', '')):
+            with self.subTest(inspect=answer), patch.object(self, 'docker_inspect', answer):
+                self.assert_bins_kept('container mounts unknown')
+
+    def test_scheduled_bins_only_run_sweeps_without_docker_or_mounts(self):
+        cannot_connect = 'failed to connect to the docker API at unix:///x.sock: dial unix /x.sock: connect: no such file or directory'
+        for ps in ((127, '', 'docker: not found'), (1, '', 'Cannot connect to the Docker daemon at unix:///x.sock.'),
+                   (1, '', cannot_connect), (0, '', '')):
+            with self.subTest(ps=ps), patch.object(self, 'docker_ps', ps):
+                self.bin.mkdir(exist_ok=True)
+                self.output.write_bytes(b'package copy')
+                os.utime(self.output, (time.time() - 7200,) * 2)
+                self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+                self.assertFalse(self.output.exists())
+
+    def test_a_build_that_starts_while_docker_answers_keeps_its_output(self):
+        def mounts():
+            self.lsof = f'p1\ncdotnet\nn{self.output}\n'
+            return cleanup.PathSet([])
+        row = cleanup.BIN_SWEEP['sweep']([self.root], self.probe, True, mounts=mounts)[0]
+        self.assertEqual(row['action'], 'skipped')
+        self.assertIn('before apply', row['reason'])
+        self.assertTrue(self.output.exists())
 
     def test_scheduled_bins_only_run_sweeps_beside_unrelated_container_mounts(self):
         self.mounts = [str(self.home / 'elsewhere')]
@@ -436,6 +468,20 @@ class BinSweepScenarios(CleanupConfigTests):
         self.assertEqual(self.sweep()['action'], 'cleared')
         self.assertFalse(self.output.exists())
         self.assertTrue((tracked / 'out.dll').exists())
+
+    def test_bin_that_holds_a_checkout_is_kept(self):
+        other = self.second_bin(self.root)
+        (other / 'nested').mkdir()
+        for make in (lambda git: git.mkdir(), lambda git: git.write_text('gitdir: elsewhere')):
+            git = other / 'nested/.git'
+            make(git)
+            os.utime(git, (time.time() - 7200,) * 2)
+            with self.subTest(directory=git.is_dir()):
+                self.sweep()
+                self.assertTrue((other / 'out.dll').exists())
+                self.assertFalse(self.output.exists())
+                self.assertIn('checkout inside', self.sweep()['reason'])
+            git.rmdir() if git.is_dir() else git.unlink()
 
     def test_scheduled_run_logs_when_no_checkout_was_examined(self):
         report, log = self.scheduled_bins_only_report([])

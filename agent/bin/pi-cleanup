@@ -355,10 +355,10 @@ class PathSet:
         if self.first_inside(path):
             return True
         p = path.lower().rstrip("/")
-        while p and p != "/":
+        while p:
             if p in self._set:
                 return True
-            p = os.path.dirname(p)
+            p = os.path.dirname(p) if p != "/" else ""
         return False
 
     def iter_inside(self, path: str):
@@ -765,28 +765,36 @@ def docker_running(notes=None) -> bool:
     return rc == 0 and bool(out.strip())
 
 
+DOCKER_STOPPED = re.compile(r"cannot connect to the docker daemon|connect: (no such file or directory|connection refused)", re.I)
+
+
 def container_mount_sources():
-    """Bind-mount sources of ALL containers (running or stopped, stopped ones can restart), None when unknown."""
-    rc, ids, _ = run(["docker", "ps", "-a", "-q"], timeout=30)
+    """Mount sources of ALL containers (running or stopped, stopped ones can restart), None when unknown."""
+    rc, ids, err = run(["docker", "ps", "-a", "-q"], timeout=30)
     ids = ids.split()
     if rc != 0:
-        return None
+        # only a missing or stopped Docker proves that nothing is mounted; a refused or failed request does not
+        return [] if rc == 127 or DOCKER_STOPPED.search(err) else None
     if not ids:
         return []
-    rc, out, _ = run(["docker", "inspect", "-f", "{{range .Mounts}}{{.Source}}\n{{end}}", *ids], timeout=60)
-    return [x for x in out.splitlines() if x.startswith("/")] if rc == 0 else None
+    rc, out, _ = run(["docker", "inspect", "-f", "{{json .Mounts}}", *ids], timeout=60)
+    try:
+        containers = [json.loads(line) or [] for line in out.splitlines() if line.strip()]
+        sources = [(mount["Type"], mount.get("Source") or "") for mounts in containers for mount in mounts]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    if rc != 0 or len(containers) != len(ids) or any(kind == "bind" and not source.startswith("/")
+                                                     for kind, source in sources):
+        return None
+    return [source for _, source in sources if source.startswith("/")]
 
 
 def docker_mounts_all():
     return container_mount_sources() or []
 
 
-def bin_sweep_mounts(ctx):
-    """Container mounts the bin sweep must keep. None when Docker does not answer: then nothing may be deleted."""
-    notes = []
-    up = docker_running(notes) if ctx.docker_up is None else ctx.docker_up
-    if not up:
-        return None if notes or ctx.docker_unresponsive else PathSet([])
+def bin_sweep_mounts():
+    """Container mounts the bin sweep must keep. None when they are unknown: then nothing may be deleted."""
     sources = container_mount_sources()
     # the sweep works on resolved paths, Docker reports the path as it was given
     return None if sources is None else PathSet(sources + [os.path.realpath(source) for source in sources])
@@ -3933,20 +3941,13 @@ class StepDeadlineReached(BIN_SWEEP["SweepInterrupted"]):
 
 
 def scheduled_bins(ctx, checkouts, probe):
-    """Adapt the bin sweep's deletion callback: stop at the step deadline and keep container mounts."""
+    """Adapt the bin sweep's deletion callback: stop at the step deadline."""
     namespace = BIN_SWEEP["sweep"].__globals__
     original = namespace["delete_candidate"]
-    mounts = []  # read once, and only when there is something to delete
 
     def delete_between_items(path, remove):
         if not ctx.ready():
             raise StepDeadlineReached()
-        if not mounts:
-            mounts.append(bin_sweep_mounts(ctx))
-        if mounts[0] is None:
-            return "container mounts unknown"
-        if mounts[0].overlaps(str(path)):
-            return "container bind mount"
         result = original(path, remove)
         ctx.deadline.count += 1
         return result
@@ -3957,7 +3958,8 @@ def scheduled_bins(ctx, checkouts, probe):
         for checkout in ctx.items(c for c in checkouts if c.exists):
             try:
                 remaining = max(0, ctx.deadline.end - time.monotonic())
-                rows.extend(BIN_SWEEP["sweep"]([checkout.path], probe, True, budget=min(60, remaining)))
+                rows.extend(BIN_SWEEP["sweep"]([checkout.path], probe, True, budget=min(60, remaining),
+                                               mounts=bin_sweep_mounts))
             except StepDeadlineReached as stop:
                 rows.extend(stop.rows)
                 if not stop.rows:
@@ -4183,7 +4185,8 @@ def main(argv=None):
                 rc, out, _ = run(cmd, timeout=timeout)
                 return out if rc == 0 else None
             progress("bins: scanning")
-            rows = BIN_SWEEP['sweep']([c.path for c in checkouts if c.exists], bin_probe, args.apply)
+            rows = BIN_SWEEP['sweep']([c.path for c in checkouts if c.exists], bin_probe, args.apply,
+                                      mounts=bin_sweep_mounts)
             progress("bins: planned")
             rep["steps"]["bins"] = {"rows": rows}
             failures += sum(r['action'] == 'failed' for r in rows)
