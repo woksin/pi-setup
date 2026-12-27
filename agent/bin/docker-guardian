@@ -11,6 +11,8 @@
 #    Local patterns: docker-guardian/local-tags.txt; only images with empty RepoDigests qualify.
 #    Pulled images use normal semver handling; versioned development tags also need >24h.
 #    Age prefers LastTagTime over Created; pinned/in-use/recent/unversioned-floating stay.
+#    Under disk pressure every unused image goes, except those pulled or used by a container in the last 2 h.
+#    Usage is remembered in $S/image-usage.json, since Docker forgets it when the container is removed.
 # Authorised (2026-10-20): "the agents need to be able to do what it needs to do".
 set -u
 case "${1:-}" in -h|--help)
@@ -94,6 +96,7 @@ import time
 
 mode, pin_file, pi_phase, phase_parser, pressure_gib = sys.argv[1:]
 end = time.monotonic() + (10 if mode == 'pressure' else 45)
+RECENT_SECONDS = 2 * 3600
 
 class CleanupBudgetExhausted(Exception):
     pass
@@ -160,6 +163,95 @@ def used_images():
         return None
     images = output.splitlines()
     return set(images) if len(images) == len(ids) and all(valid_id(i) for i in images) else None
+
+def short_name(ref):
+    return ref.removeprefix('docker.io/').removeprefix('library/')
+
+def referenced_ids(ref, images):
+    # A container event names its image as the container was created: tag, digest reference or id.
+    name, _, digest = ref.partition('@')
+    tagged = ':' in name.rsplit('/', 1)[-1]
+    def matching(key, wanted):
+        return {i['Id'] for i in images if wanted in map(short_name, i.get(key) or [])}
+    found = set()
+    if digest:
+        repo = name.rsplit(':', 1)[0] if tagged else name
+        found = matching('RepoDigests', short_name(repo + '@' + digest))
+    if not found and (tagged or not digest):
+        found = matching('RepoTags', short_name(name if tagged else name + ':latest'))
+    prefix = ref.removeprefix('sha256:')
+    if not found and re.fullmatch(r'[a-f0-9]{12,64}', prefix):
+        found = {i['Id'] for i in images if i['Id'].removeprefix('sha256:').startswith(prefix)}
+    return found
+
+def event_usage(now):
+    # Containers that came and went between passes. Docker buffers few events, so this is partial evidence.
+    output = run(['docker', 'events', '--since', '2h', '--until', str(int(now)), '--filter', 'type=container',
+                  '--filter', 'event=create', '--filter', 'event=start', '--format', '{{json .}}'])
+    if output is None:
+        return None
+    events = []
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+            events.append((event['Actor']['Attributes']['image'], min(int(event['time']), now)))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if not events:
+        return {}
+    ids = run(['docker', 'image', 'ls', '-q', '--no-trunc'])
+    ids = None if ids is None else list(dict.fromkeys(ids.splitlines()))
+    if ids is None or len(ids) > 300 or any(not valid_id(i) for i in ids):
+        return None
+    images = decode(run(['docker', 'image', 'inspect', *ids])) if ids else []
+    if not isinstance(images, list) or any(not isinstance(i, dict) or not valid_id(i.get('Id')) for i in images):
+        return None
+    seen = {}
+    for ref, at in events:
+        for iid in referenced_ids(str(ref), images):
+            seen[iid] = max(at, seen.get(iid, at))
+    return seen
+
+def record_usage():
+    # Returns the ids of images a container used within RECENT_SECONDS, and remembers them for later passes.
+    path = Path(pin_file).with_name('image-usage.json')
+    now = time.time()
+    gaps, seen = [], {}
+    try:
+        stored = json.loads(path.read_text())
+        seen = {iid: min(at, now) for iid, at in stored.items() if valid_id(iid) and isinstance(at, (int, float))}
+        if len(seen) != len(stored):
+            gaps.append('state file corrupt')
+    except FileNotFoundError:
+        gaps.append('no state file yet')
+    except (OSError, ValueError, AttributeError, TypeError):
+        gaps.append('state file unreadable or corrupt')
+
+    def save():
+        recent = {iid: int(at) for iid, at in seen.items() if now - at < RECENT_SECONDS}
+        temporary = path.with_name(path.name + '.tmp')
+        try:
+            temporary.write_text(json.dumps(recent))
+            os.replace(temporary, path)
+        except OSError:
+            gaps.append('state file not written')
+        return set(recent)
+
+    try:
+        used = used_images()
+        if used is None:
+            gaps.append('container inventory unknown')
+        seen.update(dict.fromkeys(used or (), now))
+        from_events = event_usage(now)
+        if from_events is None:
+            gaps.append('docker events unavailable')
+        for iid, at in (from_events or {}).items():
+            seen[iid] = max(at, seen.get(iid, at))
+    finally:
+        recent = save()  # keep what was seen even when the time budget runs out
+        if gaps:
+            print('images: usage evidence incomplete (' + ', '.join(gaps) + ')')
+    return recent
 
 def version(tag):
     # A suffix is a workload variant, except for explicitly known prerelease markers.
@@ -233,18 +325,26 @@ def report_pressure():
     if 0 <= free_kib / 1048576 < threshold and not local_context_block_reason():
         print(format(threshold, 'g'))
 
-def pressure_candidates(images, used, dangling_ids):
-    # Disk pressure: every unused image goes (pins/age/floating ignored) except <1h old or unknown age.
+def pressure_candidates(images, used, recent, dangling_ids):
+    # Disk pressure: every unused image goes (pins/age/floating ignored) except recently used,
+    # recently pulled/tagged or unknown age.
     candidates = []
+    kept = 0
     for image in images:
         iid = image['Id']
-        if iid in used or age(image) < 3600:
+        if iid in used:
+            continue
+        if iid in recent:
+            kept += 1
+            continue
+        if age(image) < RECENT_SECONDS:
             continue
         tags = [ref for ref in image.get('RepoTags') or [] if ref != '<none>:<none>']
         if tags:
             candidates.extend((ref, iid) for ref in tags)
         elif iid in dangling_ids:
             candidates.append((iid, iid))
+    print(f'images: pressure kept {kept} recently used')
     return candidates
 
 def remove(candidates):
@@ -274,6 +374,7 @@ def remove_while_safe(candidates):
             print('images: kept ' + ref + ' (rmi refused/unknown)')
 
 def main():
+    recent = record_usage()  # before every skip, so busy periods are recorded too
     if Path(pin_file).with_name('no-image-prune').is_file():
         print('images: skipped (no-image-prune switch)')
         return
@@ -316,7 +417,7 @@ def main():
         return
     if pressure_gib:
         print('images: pressure (free space below ' + pressure_gib + ' GiB)')
-        remove(pressure_candidates(images, used, dangling_ids))
+        remove(pressure_candidates(images, used, recent, dangling_ids))
         return
     repositories = {}
     for image in images:

@@ -66,6 +66,10 @@ if args[:2] == ['image', 'inspect']:
         out(json.dumps([by[r] for r in refs]))
     found = [i for i in cfg.get('images', []) if refs[0] in (i.get('RepoTags') or [])]
     out(json.dumps(found))
+if args[:1] == ['events']:
+    if cfg.get('events_rc'):
+        sys.exit(cfg['events_rc'])
+    out('\n'.join(json.dumps(e) for e in cfg.get('events', [])))
 if args[:1] == ['rmi']:
     out('Untagged: ' + args[1])
 if args[:2] == ['network', 'ls']:
@@ -387,7 +391,7 @@ class CleanupTests(GuardianCase):
     def pressure_scenario(self, free_gib=10):
         self.image_scenario()
         for image in self.docker_cfg['images']:
-            if 'acme/new' in image['RepoTags'][0]:  # under pressure only <1h old images are kept
+            if 'acme/new' in image['RepoTags'][0]:  # under pressure recently pulled images are kept
                 image['Created'] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)).isoformat()
         self.docker_cfg['images'].append(self.image('0', ['acme/tagless:1.0.0'], hours=48, Metadata={'LastTagTime': '0001-01-01T00:00:00Z'}, Created='bogus'))
         self.docker_cfg['images'].append(dict(self.image('0', [], hours=48, dangling=True), Id=DANGLING))
@@ -410,6 +414,99 @@ class CleanupTests(GuardianCase):
         self.assertFalse([c for c in removed if ' -' in c], removed)
         self.assertIn('images: pressure', self.log_text())
         self.assertIn('docker builder prune -f --keep-storage 0', self.call_lines('docker'))
+
+    def usage(self):
+        return json.loads((self.state / 'image-usage.json').read_text())
+
+    def event(self, ref, minutes=10):
+        return {'Type': 'container', 'Action': 'create', 'time': int(time.time()) - minutes * 60,
+                'Actor': {'Attributes': {'image': ref}}}
+
+    def test_disk_pressure_keeps_an_image_used_recently_whose_container_is_gone(self):
+        self.pressure_scenario()
+        self.docker_cfg['containers'] = [dict(id='f' * 12, status='running', finished='', image=image_id('1'))]
+        self.write_docker()
+        self.set_free_gib(500)
+        self.run_guardian()  # sees the container; the next pass does not
+        self.docker_cfg['containers'] = []
+        self.write_docker()
+        self.set_free_gib(10)
+        self.set_state('last-gc', 0)
+        self.calls.write_text('')
+        self.run_guardian()
+        removed = self.call_lines('docker rmi')
+        self.assertNotIn('docker rmi acme/app:1.0.0', removed)
+        self.assertIn('docker rmi acme/app:1.1.0', removed)
+        self.assertIn('images: pressure kept 1 recently used', self.log_text())
+
+    def test_disk_pressure_keeps_images_seen_only_through_events(self):
+        self.pressure_scenario()
+        digest = 'sha256:' + 'e' * 64
+        self.docker_cfg['images'] = [
+            self.image('1', ['acme/tagged:1.0']),
+            self.image('2', ['acme/implicit:latest']),
+            self.image('3', ['mongo:8.2']),
+            self.image('4', [], RepoDigests=['acme/digest@' + digest]),
+            self.image('5', ['acme/by-id:1.0']),
+            self.image('6', ['acme/unused:1.0']),
+        ]
+        self.docker_cfg['containers'] = []
+        self.docker_cfg['events'] = [self.event(ref) for ref in (
+            'acme/tagged:1.0', 'acme/implicit', 'docker.io/library/mongo:8.2',
+            'acme/digest:2.0@' + digest, image_id('5'), 'acme/gone:1.0')]
+        self.write_docker()
+        self.run_guardian()
+        self.assertEqual(self.call_lines('docker rmi'), ['docker rmi acme/unused:1.0'])
+        self.assertEqual(sorted(self.usage()), [image_id(c) for c in '12345'])
+        events = self.call_lines('docker events')
+        self.assertEqual(len(events), 1)
+        for part in ('--since 2h', '--until ', '--filter type=container', '--filter event=create'):
+            self.assertIn(part, events[0])
+
+    def test_disk_pressure_removes_an_image_last_used_over_two_hours_ago(self):
+        self.pressure_scenario()
+        now = int(time.time())
+        self.set_state('image-usage.json', json.dumps({image_id('1'): now - 7500, image_id('2'): now - 5400}))
+        self.run_guardian()
+        removed = self.call_lines('docker rmi')
+        self.assertIn('docker rmi acme/app:1.0.0', removed)
+        self.assertNotIn('docker rmi acme/app:1.1.0', removed)
+        self.assertNotIn(image_id('1'), self.usage())
+
+    def test_disk_pressure_keeps_an_image_pulled_within_two_hours(self):
+        self.pressure_scenario()
+        self.docker_cfg['containers'] = []
+        self.docker_cfg['images'] = [self.image('1', ['acme/app:fresh'], hours=1.5),
+                                     self.image('2', ['acme/app:stale'], hours=2.5)]
+        self.write_docker()
+        self.run_guardian()
+        self.assertEqual(self.call_lines('docker rmi'), ['docker rmi acme/app:stale'])
+
+    def test_usage_is_recorded_on_a_pass_skipped_for_an_integration_phase(self):
+        self.image_scenario()
+        (self.home / '.pi/agent/bin/pi-phase').write_text(
+            '#!/bin/sh\necho "pi-phase: integration x pid=1 cwd=/x elapsed=5s running"\n')
+        self.docker_cfg['events'] = [self.event('acme/app:1.0.0')]
+        self.write_docker()
+        self.run_guardian()
+        self.assertIn('integration phase active', self.log_text())
+        self.assertEqual(sorted(self.usage()), [image_id('1'), image_id('7')])
+
+    def test_corrupt_usage_file_and_failing_events_do_not_stop_the_pass(self):
+        self.pressure_scenario()
+        for corrupt in ('{not json', '[1]', '{"%s": "soon"}' % image_id('1')):
+            with self.subTest(corrupt=corrupt):
+                self.set_state('image-usage.json', corrupt)
+                self.set_state('last-gc', 0)
+                self.docker_cfg['events_rc'] = 1
+                self.write_docker()
+                self.log.unlink(missing_ok=True)
+                self.calls.write_text('')
+                self.run_guardian()
+                self.assertIn('docker rmi acme/app:1.0.0', self.call_lines('docker rmi'))
+                self.assertEqual(sorted(self.usage()), [image_id('7')])
+                self.assertEqual(self.log_text().count('usage evidence incomplete'), 1)
+                self.assertNotIn('images: failed', self.log_text())
 
     def test_without_pressure_builder_cache_keeps_eight_gb_and_pins_hold(self):
         self.pressure_scenario(free_gib=500)
