@@ -765,14 +765,31 @@ def docker_running(notes=None) -> bool:
     return rc == 0 and bool(out.strip())
 
 
-def docker_mounts_all():
-    """Bind-mount sources of ALL containers (running or stopped, stopped ones can restart)."""
+def container_mount_sources():
+    """Bind-mount sources of ALL containers (running or stopped, stopped ones can restart), None when unknown."""
     rc, ids, _ = run(["docker", "ps", "-a", "-q"], timeout=30)
     ids = ids.split()
-    if rc != 0 or not ids:
+    if rc != 0:
+        return None
+    if not ids:
         return []
     rc, out, _ = run(["docker", "inspect", "-f", "{{range .Mounts}}{{.Source}}\n{{end}}", *ids], timeout=60)
-    return [x for x in out.splitlines() if x.startswith("/")] if rc == 0 else []
+    return [x for x in out.splitlines() if x.startswith("/")] if rc == 0 else None
+
+
+def docker_mounts_all():
+    return container_mount_sources() or []
+
+
+def bin_sweep_mounts(ctx):
+    """Container mounts the bin sweep must keep. None when Docker does not answer: then nothing may be deleted."""
+    notes = []
+    up = docker_running(notes) if ctx.docker_up is None else ctx.docker_up
+    if not up:
+        return None if notes or ctx.docker_unresponsive else PathSet([])
+    sources = container_mount_sources()
+    # the sweep works on resolved paths, Docker reports the path as it was given
+    return None if sources is None else PathSet(sources + [os.path.realpath(source) for source in sources])
 
 
 # ----------------------------------------------------------------------------
@@ -3916,13 +3933,20 @@ class StepDeadlineReached(BIN_SWEEP["SweepInterrupted"]):
 
 
 def scheduled_bins(ctx, checkouts, probe):
-    """Adapt the bin sweep's deletion callback without changing its safety checks."""
+    """Adapt the bin sweep's deletion callback: stop at the step deadline and keep container mounts."""
     namespace = BIN_SWEEP["sweep"].__globals__
     original = namespace["delete_candidate"]
+    mounts = []  # read once, and only when there is something to delete
 
     def delete_between_items(path, remove):
         if not ctx.ready():
             raise StepDeadlineReached()
+        if not mounts:
+            mounts.append(bin_sweep_mounts(ctx))
+        if mounts[0] is None:
+            return "container mounts unknown"
+        if mounts[0].overlaps(str(path)):
+            return "container bind mount"
         result = original(path, remove)
         ctx.deadline.count += 1
         return result

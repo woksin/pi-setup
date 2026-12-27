@@ -77,7 +77,9 @@ def prune_build_dirs(directory, dirs, files, include_obj):
     dirs[:] = [d for d in dirs if d not in
                ('.git', 'node_modules', '.ai-work', '.worktrees',
                 '.venv', 'venv', '.tox', 'vendor', 'target', '__pycache__')
-               and (d != 'obj' or include_obj) and not (directory / d).is_symlink()]
+               and (d != 'obj' or include_obj) and not (directory / d).is_symlink()
+               # a nested checkout has its own index, so this root cannot see which of its files are tracked
+               and not (directory / d / '.git').exists()]
     names = [name for name in ('bin', 'obj') if name in dirs]
     for name in names:
         dirs.remove(name)
