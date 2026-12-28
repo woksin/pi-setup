@@ -44,14 +44,30 @@ class LeaseAttribution(unittest.TestCase):
     def test_held_lock_or_live_group_counts_but_reused_pid_does_not(self):
         self.lease("reused", pgid=200)
         self.lease("orphan", pgid=300, nestedGroups=[400])
+        self.lease("reused-group", pgid=500)
+        self.lease("nested", nestedGroups=[600], nestedStarted={"600": 990})
+        self.lease("nested-reused", nestedGroups=[500], nestedStarted={"500": 890})
         held = self.lease("held")
         with held.open("rb+") as lock, patch.object(dg.subprocess, "run") as ps:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            ps.return_value.stdout = "200 200 Z\n400 400 S\n"
+            ps.return_value.stdout = ("200 200 Z\n400 400 S\n500 500 Ss Thu Jan  1 00:15:00 1970\n"
+                                      "600 600 Ss Thu Jan  1 00:16:29 1970\n")
             self.assertEqual(self.phases(), ["- test held cwd=~ elapsed=120s",
+                                             "- test nested cwd=~ elapsed=120s",
                                              "- test orphan cwd=~ elapsed=120s"])
         ps.assert_called_once()
         self.commands.run.assert_not_called()
+
+    def test_nonfinite_nested_timestamps_do_not_exclude_a_live_group(self):
+        listing = "500 500 Ss Thu Jan  1 00:15:00 1970\n"
+        with patch.object(dg.subprocess, "run") as ps, patch.object(dg.time, "time", return_value=1000):
+            ps.return_value.stdout = listing
+            for moment, kept in ((float("-inf"), True), (float("inf"), True), (float("nan"), True),
+                                 (-10**400, False)):
+                with self.subTest(moment=moment):
+                    self.lease("nested", nestedGroups=[500], nestedStarted={"500": moment})
+                    expected = [("test", "nested", str(self.home), 120)] if kept else []
+                    self.assertEqual(dg.lease_phases(str(self.home)), expected)
 
     def test_failed_group_probe_falls_back_to_pid(self):
         self.lease("unknown", pgid=300)

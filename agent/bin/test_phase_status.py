@@ -72,7 +72,7 @@ class FormatterDriftTests(unittest.TestCase):
                 pi_phase.save(state / "heavy-0.json", dict(token="t", kind="test", label="l", cwd=CWD, **data))
                 out = io.StringIO()
                 with patch.object(pi_phase, "process_snapshot", return_value=snapshot), \
-                        patch.object(pi_phase, "live_groups", return_value=set(live)), \
+                        patch.object(pi_phase, "live_groups", return_value=dict.fromkeys(live)), \
                         patch.object(pi_phase, "worktree_status"), redirect_stdout(out):
                     self.assertEqual(pi_phase.status(state, Path(tmp) / "config.json"), 0)
             finally:

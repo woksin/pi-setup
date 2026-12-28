@@ -187,14 +187,17 @@ class WorktreeLockTests(Harness):
         dead = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
         dead.wait(timeout=3)
         month_ago = time.time() - 30 * 86400
-        # (case, holder pid, nested pgid, recovered, acquired): a live pid that started after the lease was acquired is a reused pid.
-        cases = (("dead", dead.pid, dead.pid, True, None),
-                 ("holder-alive", os.getpid(), dead.pid, False, None),
-                 ("holder-alive-since-acquired", os.getpid(), dead.pid, False, time.time() + 60),
-                 ("pid-reused", os.getpid(), dead.pid, True, month_ago),
-                 ("group-alive", dead.pid, os.getpgrp(), False, None))
+        # (case, holder pid, nested pgid, recovered, acquired, group started): a live pid or group leader that
+        # started after it was recorded has a reused id.
+        cases = (("dead", dead.pid, dead.pid, True, None, None),
+                 ("holder-alive", os.getpid(), dead.pid, False, None, None),
+                 ("holder-alive-since-acquired", os.getpid(), dead.pid, False, time.time() + 60, None),
+                 ("pid-reused", os.getpid(), dead.pid, True, month_ago, None),
+                 ("group-alive", dead.pid, os.getpgrp(), False, None, None),
+                 ("group-alive-since-recorded", dead.pid, os.getpgrp(), False, month_ago, time.time()),
+                 ("group-reused", dead.pid, os.getpgrp(), True, month_ago, month_ago))
         for action in ("status", "claim"):
-            for case, pid, pgid, recovered, acquired in cases:
+            for case, pid, pgid, recovered, acquired, started in cases:
                 with self.subTest(action=action, case=case):
                     root = os.path.realpath(self.root / f"{action}-{case}")
                     path, info, key = pi_phase.worktree_paths(self.state, root)
@@ -203,7 +206,7 @@ class WorktreeLockTests(Harness):
                                              **({} if acquired is None else {"acquired": acquired})))
                     guard = path.with_suffix(".groups") / "nested.json"
                     guard.parent.mkdir()
-                    pi_phase.save(guard, dict(token="old", pgid=pgid))
+                    pi_phase.save(guard, dict(token="old", pgid=pgid, **({} if started is None else {"started": started})))
                     if action == "status":
                         code, output = self.done(self.start_in(self.repo, "status"))
                         self.assertEqual(code, 0, output)
