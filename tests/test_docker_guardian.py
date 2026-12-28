@@ -761,6 +761,24 @@ class CleanupTests(GuardianCase):
         self.run_guardian()
         self.assertNotEqual(self.call_lines('docker rmi'), [], self.log_text())
 
+    def test_a_phase_nested_in_another_blocks_image_cleanup_like_its_own_kind(self):
+        self.image_scenario()
+        stub = self.home / '.pi/agent/bin/pi-phase'
+        for nested, reason in (('integration', 'integration phase active'),
+                               ('build,integration', 'integration phase active'),
+                               ('unknown', 'unsupported phase kind active'),
+                               ('build', None)):
+            with self.subTest(nested=nested):
+                stub.write_text('#!/bin/sh\necho "pi-phase: test x pid=1 cwd=/x elapsed=5s running '
+                                f'policy=queued source=default nested={nested}"\n')
+                self.set_state('last-gc', 0)
+                self.run_guardian()
+                if reason:
+                    self.assertEqual(self.call_lines('docker rmi'), [])
+                    self.assertIn(reason, self.log_text())
+                else:
+                    self.assertNotEqual(self.call_lines('docker rmi'), [], self.log_text())
+
     def test_unparseable_active_line_is_unknown_not_idle(self):
         self.image_scenario()
         (self.home / '.pi/agent/bin/pi-phase').write_text(

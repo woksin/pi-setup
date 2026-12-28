@@ -3304,6 +3304,22 @@ class PhaseTests(unittest.TestCase):
         self.assertNotIn("worktree-lock", self.done(self.start("status"))[1])
 
     @patch.dict(os.environ, PI_PHASE_WORKTREE_LOCK="1")
+    def test_status_names_a_nested_integration_phase_while_it_runs(self):
+        inside = "import subprocess,sys,json; subprocess.run(json.loads(sys.argv[1]), check=True)"
+        for extra in ([], ["--active"]):
+            with self.subTest(extra=extra):
+                nested = self.cli("run", "--kind", "integration", "--label", "inner", "--rerun", "--policy", "queued",
+                                  "--queue-timeout", "2", "--timeout", "10", "--",
+                                  sys.executable, "-c", inside, json.dumps(self.cli("status", *extra)))
+                after = self.cli("status", *extra)
+                script = inside + "; subprocess.run(json.loads(sys.argv[2]), check=True)"
+                code, output = self.done(self.run_phase(
+                    timeout="20", command=[sys.executable, "-c", script, json.dumps(nested), json.dumps(after)]))
+                self.assertEqual(code, 0, output)
+                lines = [line for line in output.splitlines() if " elapsed=" in line and " policy=" in line]
+                self.assertEqual([line.endswith(" nested=integration") for line in lines], [True, False], output)
+
+    @patch.dict(os.environ, PI_PHASE_WORKTREE_LOCK="1")
     def test_unrelated_process_cannot_forge_nested_holder(self):
         marker = self.root / "holder-env"
         script = ("import os,json,pathlib,sys,time; "

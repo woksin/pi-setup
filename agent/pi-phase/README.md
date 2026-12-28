@@ -13,6 +13,8 @@ Requires Python **3.9 or newer** on macOS or Linux, with `ps` on PATH. Python bu
 ~/.pi/agent/bin/pi-phase status --active   # running phases only, without the queue or the slower worktree lock scan
 ```
 
+A phase started inside another phase in the same worktree uses that phase's slot, so `status` shows it on the outer phase's line: `nested=integration`, or several kinds separated by commas. `docker-guardian` skips image cleanup while an integration phase runs, nested or not, and `pi-cleanup` then keeps pinned and recent images even when disk space is low.
+
 Pack and restore are build phases: use `--kind build` for `dotnet pack` and `dotnet restore`. Wrap local-package scripts the same way; the dotnet shim applies inside the script:
 
 ```sh

@@ -3259,7 +3259,7 @@ def holder_environment(state, root, held, token, environment, holder=None):
     return environment
 
 
-def nested_group(state, holder, pgid, safe=None):
+def nested_group(state, holder, pgid, safe=None, kind=None):
     """Preserve slot orphan guards even if the outer supervisor exits first."""
     if not holder:
         return True
@@ -3277,13 +3277,16 @@ def nested_group(state, holder, pgid, safe=None):
                 continue
             groups = set(info.get("nestedGroups", []))
             starts = nested_starts(info)
+            kinds = nested_kinds(info)
             if safe is None:
                 groups.add(pgid)
                 starts[str(pgid)] = started
+                kinds[str(pgid)] = kind
             elif safe:
                 groups.discard(pgid)
                 starts.pop(str(pgid), None)
-            info.update(nestedGroups=sorted(groups), nestedStarted=starts)
+                kinds.pop(str(pgid), None)
+            info.update(nestedGroups=sorted(groups), nestedStarted=starts, nestedKinds=kinds)
             save(path, info)
     return True
 
@@ -3564,6 +3567,18 @@ def live_groups(timeout):
 def nested_starts(info):
     starts = info.get("nestedStarted")
     return dict(starts) if isinstance(starts, dict) else {}
+
+
+def nested_kinds(info):
+    kinds = info.get("nestedKinds")
+    return dict(kinds) if isinstance(kinds, dict) else {}
+
+
+def nested_kinds_shown(info, groups):
+    """Kinds of the nested phases among `groups`; `unknown` when a record does not say, so readers can stay careful."""
+    kinds = nested_kinds(info)
+    shown = {kinds.get(str(pgid)) for pgid in info.get("nestedGroups", []) if pgid in groups}
+    return sorted(kind if kind in KINDS else "unknown" for kind in shown)
 
 
 def lease_groups(info):
@@ -4621,11 +4636,13 @@ def status(state, configuration=CONFIG, active_only=False):
                                    if pgid in groups and not state.startswith("Z"))
                 phase_state = f"draining pids={','.join(map(str, lingering)) or 'none'}" + (
                     " orphan-group" if orphan else "")
+        nested = ",".join(nested_kinds_shown(data, groups))
         note(f"{data.get('kind', 'unknown')} {data.get('label', 'unknown')} "
              f"pid={data.get('pid', '?')} cwd={data.get('cwd', '?')} "
              f"elapsed={age}s {phase_state}"
              f"{' fast' if data.get('fast') or path.name.startswith('fast-') else ''}"
-             f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}")
+             f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}"
+             f"{f' nested={nested}' if nested else ''}")
     if not seen:
         note("no active phases")
     if active_only:
@@ -5356,7 +5373,7 @@ def run(args, state, configuration, output=None):
                                fast=admission_args.fast, policy=admission_args.policy, source=admission_args.source,
                                **({"workers": workers} if workers is not None else {})))
             worktree.publish(proc.pid)
-            if not nested_group(state, worktree.holder, proc.pid):
+            if not nested_group(state, worktree.holder, proc.pid, kind=args.kind):
                 note("parent phase released its slots during nested registration; command not started")
                 return 125
             if cancelled[0]:

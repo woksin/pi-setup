@@ -140,9 +140,10 @@ def phase_block_reason():
         phases = None
     if phases is None:
         return 'phase-status unparseable'
-    if any(phase['kind'] == 'integration' for phase in phases):
+    kinds = {kind for phase in phases for kind in (phase['kind'], *phase['nested'])}
+    if 'integration' in kinds:
         return 'integration phase active'
-    if any(phase['kind'] not in ('build', 'test', 'ci') for phase in phases):
+    if kinds - {'build', 'test', 'ci'}:
         return 'unsupported phase kind active'
     return None
 

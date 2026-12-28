@@ -117,6 +117,18 @@ class FormatterDriftTests(unittest.TestCase):
         text = self.render(dict(pid=42, pgid=4242), False, {42: (1, 4242, "S")}, live={4242})
         self.assertEqual(self.parsed(text)["state"], "orphan-group")
 
+    def test_nested_phases_are_shown_by_kind_until_they_end(self):
+        me = os.getpid()
+        data = dict(pid=me, pgid=me, nestedGroups=[50, 51], nestedKinds={"50": "integration", "51": "build"})
+        self.assertEqual(self.parsed(self.render(data, True, {me: (1, me, "S")}))["nested"], ["build", "integration"])
+        # Recorded by an older pi-phase: something is nested, but not what.
+        data.pop("nestedKinds")
+        self.assertEqual(self.parsed(self.render(data, True, {me: (1, me, "S")}))["nested"], ["unknown"])
+        # The outer phase is gone; only the nested build still runs.
+        data["nestedKinds"] = {"50": "integration", "51": "build"}
+        phase = self.parsed(self.render(data, False, {51: (1, 51, "S")}, live={51}))
+        self.assertEqual((phase["orphan"], phase["nested"]), (True, ["build"]))
+
     def test_draining(self):
         text = self.render(dict(pid=42, pgid=42), True, {43: (1, 42, "S")})
         phase = self.parsed(text)
