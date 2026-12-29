@@ -113,6 +113,24 @@ class FormatterDriftTests(unittest.TestCase):
         text = self.render(dict(pid=me, pgid=me), True, {me: (1, me, "S")})
         self.assertEqual(self.parsed(text)["state"], "running")
 
+    def test_a_label_with_line_breaks_does_not_hide_the_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            held = []
+            for name, kind, label in (("heavy-0", "build", "plain"), ("integration-0", "integration", "two\nlines\r\u2028end")):
+                held.append(pi_phase.lock_file(state / f"{name}.lock"))
+                pi_phase.save(state / f"{name}.json", dict(token=name, kind=kind, label=label, cwd=CWD,
+                                                           pid=os.getpid(), pgid=os.getpid()))
+            out = io.StringIO()
+            try:
+                with redirect_stdout(out):
+                    pi_phase.main(["status", "--active"], state=state, configuration=Path(tmp) / "config.json")
+            finally:
+                for fd in held:
+                    os.close(fd)
+            self.assertEqual([p["kind"] for p in phase_status.active_phases(out.getvalue())], ["build", "integration"])
+
     def test_orphan_group(self):
         text = self.render(dict(pid=42, pgid=4242), False, {42: (1, 4242, "S")}, live={4242})
         self.assertEqual(self.parsed(text)["state"], "orphan-group")

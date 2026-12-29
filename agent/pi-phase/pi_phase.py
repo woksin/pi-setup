@@ -4597,6 +4597,11 @@ def host_budget_status(cpu, units, light):
     note(f"host budget: {cpu.mode} {units}/{ceiling} units; light={light}/1")
 
 
+def one_line(value):
+    """A label or path may contain line breaks; the status line is read line by line."""
+    return "\\n".join(str(value).splitlines())
+
+
 def status(state, configuration=CONFIG, active_only=False):
     settings = config(configuration)
     options = settings.options
@@ -4667,8 +4672,8 @@ def status(state, configuration=CONFIG, active_only=False):
                 phase_state = f"draining pids={','.join(map(str, lingering)) or 'none'}" + (
                     " orphan-group" if orphan else "")
         nested = ",".join(nested_kinds_shown(data, groups))
-        note(f"{data.get('kind', 'unknown')} {data.get('label', 'unknown')} "
-             f"pid={data.get('pid', '?')} cwd={data.get('cwd', '?')} "
+        note(f"{data.get('kind', 'unknown')} {one_line(data.get('label', 'unknown'))} "
+             f"pid={data.get('pid', '?')} cwd={one_line(data.get('cwd', '?'))} "
              f"elapsed={age}s {phase_state}"
              f"{' fast' if data.get('fast') or path.name.startswith('fast-') else ''}"
              f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}"

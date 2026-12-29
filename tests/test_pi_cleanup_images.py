@@ -256,6 +256,19 @@ class DevImageTests(ImageCase):
         self.assertEqual(d['rmi'][0]['result'], 'removed')
         self.assertTrue(d['rmi'][1]['result'].startswith('skipped: an integration phase'), d['rmi'][1])
 
+    def test_t2_an_integration_phase_that_starts_between_two_tags_of_an_image_keeps_the_other_tag(self):
+        docker = Docker([self.image(['cratis/x:1-dev', 'cratis/x:2-dev'], iid='sha256:a'),
+                         self.image('cratis/y:1-dev', iid='sha256:b')])
+
+        def run(cmd, **kwargs):
+            if cmd[:2] == ['docker', 'rmi']:
+                docker.phases = INTEGRATION
+            return docker(cmd, **kwargs)
+        d = self.apply(run)
+        self.assertEqual(docker.rmis(), [['docker', 'rmi', 'cratis/x:1-dev']])
+        self.assertTrue(d['rmi'][0]['result'].endswith('1 of 2 tags removed'), d['rmi'][0])
+        self.assertTrue(d['rmi'][1]['result'].startswith('skipped: an integration phase'), d['rmi'][1])
+
     def test_u_nothing_is_removed_while_the_image_guard_is_taken(self):
         docker = Docker([self.image()])
         with self.image_removal(self.pi_phase) as held:

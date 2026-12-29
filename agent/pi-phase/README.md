@@ -13,9 +13,9 @@ Requires Python **3.9 or newer** on macOS or Linux, with `ps` on PATH. Python bu
 ~/.pi/agent/bin/pi-phase status --active   # running phases only, without the queue or the slower worktree lock scan
 ```
 
-A phase started inside another phase in the same worktree uses that phase's slot, so `status` shows it on the outer phase's line: `nested=integration`, or several kinds separated by commas. `docker-guardian` and `pi-cleanup` remove no image by tag or ID while an integration phase runs, nested or not. They check this again before each image.
+A phase started inside another phase in the same worktree uses that phase's slot, so `status` shows it on the outer phase's line: `nested=integration`, or several kinds separated by commas. `docker-guardian` and `pi-cleanup` do not start removing an image by tag or ID while an integration phase runs, nested or not. They check this again before each `docker rmi`.
 
-An integration phase that starts while one of them removes an image waits until that image is done, at most 210 seconds, and stops the cleanup of the rest. An image that was removed just before is gone, so the phase must pull or build it again. The other phase kinds do not wait. Pruning dangling images in `pi-cleanup` does not look at the phases.
+An integration phase that starts during a `docker rmi` waits until it is done and stops the cleanup of the rest. The phase starts anyway after 210 seconds, or when the lock file `state/images.guard` cannot be used, and says so in its output. An image that was removed just before is gone, so the phase must pull or build it again. The other phase kinds do not wait. Pruning dangling images in `pi-cleanup` does not look at the phases.
 
 Pack and restore are build phases: use `--kind build` for `dotnet pack` and `dotnet restore`. Wrap local-package scripts the same way; the dotnet shim applies inside the script:
 
