@@ -129,7 +129,7 @@ class DevImageTests(ImageCase):
                 self.assertEqual(self.ids(cands), ['sha256:m'])  # general 7-day rule only
 
     def test_g2_plan_docker_notes_a_failed_scan_and_never_removes_dev_images(self):
-        ctx = cleanup.Ctx(cleanup.parse_args([]))
+        ctx = cleanup.Ctx(cleanup.parse_args(['--docker-pressure-gib', '0']))  # independent of the real free space
         ctx.docker_up = True
         ctx.checkouts = [self.checkout]
         docker = Docker([self.image(created=3)], grep=(128, '', 'fatal'))
@@ -142,7 +142,7 @@ class DevImageTests(ImageCase):
     def test_h_no_known_checkouts_skips_the_dev_rule_with_a_note(self):
         refs, error = cleanup.dockerfile_refs([])
         self.assertEqual(error, 'no checkouts known')
-        ctx = cleanup.Ctx(cleanup.parse_args(['--only', 'docker']))
+        ctx = cleanup.Ctx(cleanup.parse_args(['--only', 'docker', '--docker-pressure-gib', '0']))
         ctx.docker_up = True
         docker = Docker([self.image(created=3)])
         with patch.object(cleanup, 'run', side_effect=lambda cmd, **k: (0, '', '') if cmd[:2] == ['docker', 'system'] else docker(cmd, **k)):

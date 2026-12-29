@@ -494,7 +494,7 @@ class ChromeCloneTests(ReclaimFixture):
             self.assertEqual(cleanup.tmp_clone_roots(), [str(base / 'X' / cleanup.CHROME_CLONE_NAME)])
 
 
-class NugetUnusedTests(unittest.TestCase):
+class NugetFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix='pisetup-test.nuget.')))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -505,6 +505,10 @@ class NugetUnusedTests(unittest.TestCase):
         env = patch.dict(os.environ, {'NUGET_PACKAGES': str(self.packages)})
         env.start()
         self.addCleanup(env.stop)
+        self.busy = None
+        busy = patch.object(cleanup, 'nuget_busy_reason', side_effect=lambda: self.busy)
+        busy.start()
+        self.addCleanup(busy.stop)
 
     def version(self, name, version, age_days, source='https://api.nuget.org/v3/index.json'):
         vd = self.packages / name / version
@@ -521,6 +525,8 @@ class NugetUnusedTests(unittest.TestCase):
         ctx.snap = cleanup.PathSet(list(held))
         return ctx
 
+
+class NugetUnusedTests(NugetFixture):
     def candidates(self, *flags, held=()):
         return {Path(p).relative_to(self.packages).as_posix()
                 for p in cleanup.plan_nuget_trim(self.ctx(*flags, held=held))[0]}
@@ -615,6 +621,110 @@ class NugetUnusedTests(unittest.TestCase):
         with patch.dict(os.environ, {'NUGET_PACKAGES': '', 'HOME': str(home)}), patch.object(
                 cleanup, 'run', return_value=(127, '', 'missing')):
             self.assertEqual(cleanup.nuget_packages_dir(), os.path.realpath(config))
+
+
+class NugetTrimActiveTests(NugetFixture):
+    """The caches-step trim while builds start and checkouts reference old packages (pi-setup#365)."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / 'repo'
+        self.repo.mkdir()
+        state = patch.object(cleanup, 'STATE_DIR', str(self.tmp / 'state'))
+        state.start()
+        self.addCleanup(state.stop)
+        snapshot = patch.object(cleanup, 'take_snapshot', return_value=cleanup.PathSet([]))
+        snapshot.start()
+        self.addCleanup(snapshot.stop)
+
+    def assets(self, text, checkout=None):
+        path = (checkout or self.repo) / 'App/obj/project.assets.json'
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+
+    def trim(self, scheduled=False, versions=()):
+        ctx = self.ctx('--apply', '--roots', str(self.tmp), *(['--scheduled'] if scheduled else []))
+        ctx.checkouts = [SimpleNamespace(path=str(self.repo))]
+        item = {'name': 'nuget packages trim', 'action': 'run', 'paths': [] if scheduled else [str(v) for v in versions]}
+        if scheduled:
+            ctx.deadline = cleanup.StepDeadline('caches', 600, [])
+            item.update(scheduled_trim=True, size=0)
+        cleanup.apply_caches(ctx, {'items': [item]})
+        return item
+
+    def test_build_starting_mid_trim_stops_it_and_the_next_run_resumes(self):
+        remove = cleanup.trash_remove
+        for scheduled in (False, True):
+            with self.subTest(scheduled=scheduled):
+                name = f'pkg{int(scheduled)}'
+                versions = [self.version(name, f'{n}.0.0', 10) for n in (1, 2, 3)]
+
+                def build_starts(vd, cutoff):
+                    self.busy = 'running: dotnet'
+                    return remove(vd, cutoff)
+
+                with patch.object(cleanup, 'NUGET_RECHECK_SECONDS', 0, create=True), \
+                        patch.object(cleanup, 'trash_remove', side_effect=build_starts):
+                    item = self.trim(scheduled, versions)
+                self.assertEqual([v.exists() for v in versions], [False, True, True])
+                self.assertEqual((item['result']['stopped'], item['result']['failed']), ('running: dotnet', 0))
+                self.assertEqual(cleanup.caches_failures({'items': [item]}), 0)
+                self.assertIn('stopped=running: dotnet',
+                              cleanup.caches_summary_lines({'items': [item]}, True)[0])
+                if scheduled:
+                    saved = json.loads((self.tmp / 'state/nuget.json').read_text())
+                    self.assertEqual(saved, str(versions[0]))
+                self.busy = None
+                self.assertEqual(self.trim(scheduled, versions[1:])['result']['deleted'], 2)
+
+    def test_referenced_version_is_kept_and_unreferenced_one_is_removed(self):
+        worktree = self.repo / '.worktrees/feature'
+        referenced = self.version('pkg', '1.0.0', 10)
+        stale = self.version('pkg', '2.0.0', 10)
+        self.assets(json.dumps({'libraries': {
+            'Pkg/1.0.0': {'type': 'package', 'path': 'pkg/1.0.0'},
+            'App/1.0.0': {'type': 'project', 'path': '../App.csproj'}}}), worktree)
+        for scheduled in (False, True):
+            with self.subTest(scheduled=scheduled):
+                stale.exists() or self.version('pkg', '2.0.0', 10)
+                self.trim(scheduled, [referenced, stale])
+                self.assertEqual((referenced.exists(), stale.exists()), (True, False))
+
+    def test_downloaded_targeting_packs_are_kept(self):
+        kept = [self.version('app.ref', v, 10) for v in ('1.0.0', '2.0.0')]
+        stale = self.version('app.ref', '3.0.0', 10)
+        self.assets(json.dumps({'libraries': {}, 'project': {'frameworks': {'net10.0': {'downloadDependencies': [
+            {'name': 'App.Ref', 'version': '[1.0.0, 1.0.0];[2.0.0, 2.0.0]'}]}}}}))
+        self.trim(versions=[*kept, stale])
+        self.assertEqual([v.exists() for v in (*kept, stale)], [True, True, False])
+
+    def test_unusable_reference_information_skips_the_trim(self):
+        stale = self.version('pkg', '1.0.0', 10)
+        cases = {'invalid json': '{', 'not an assets file': '[]', 'library without path':
+                 '{"libraries": {"A/1": {"type": "package"}}}', 'open download range':
+                 '{"libraries": {}, "project": {"frameworks": {"net10.0": {"downloadDependencies": '
+                 '[{"name": "A", "version": "[1.0.0, )"}]}}}}', 'unreadable': None,
+                 'out of time': None, 'incomplete discovery': None}
+        for case, text in cases.items():
+            with self.subTest(case=case):
+                shutil.rmtree(self.repo / 'App', ignore_errors=True)
+                seconds, gaps = 0 if case == 'out of time' else 60, []
+                if text is not None:
+                    self.assets(text)
+                elif case == 'unreadable':
+                    (self.repo / 'App/obj').mkdir(parents=True)
+                    (self.repo / 'App/obj/project.assets.json').symlink_to(self.tmp / 'missing')
+                elif case == 'incomplete discovery':
+                    gaps = ['find timed out']
+                with patch.object(cleanup, 'NUGET_REFERENCE_SECONDS', seconds, create=True), \
+                        patch.object(cleanup, 'DISCOVERY_GAPS', gaps, create=True):
+                    item = self.trim(versions=[stale])
+                self.assertEqual((item['action'], stale.exists()), ('skip', True))
+                self.assertTrue(item['reason'])
+
+    def test_checkout_without_assets_files_trims_as_before(self):
+        stale = self.version('pkg', '1.0.0', 10)
+        self.assertEqual(self.trim(versions=[stale])['result']['deleted'], 1)
 
 
 if __name__ == '__main__':

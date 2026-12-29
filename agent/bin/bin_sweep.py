@@ -77,7 +77,9 @@ def prune_build_dirs(directory, dirs, files, include_obj):
     dirs[:] = [d for d in dirs if d not in
                ('.git', 'node_modules', '.ai-work', '.worktrees',
                 '.venv', 'venv', '.tox', 'vendor', 'target', '__pycache__')
-               and (d != 'obj' or include_obj) and not (directory / d).is_symlink()]
+               and (d != 'obj' or include_obj) and not (directory / d).is_symlink()
+               # a nested checkout has its own index, so this root cannot see which of its files are tracked
+               and not (directory / d / '.git').exists()]
     names = [name for name in ('bin', 'obj') if name in dirs]
     for name in names:
         dirs.remove(name)
@@ -92,7 +94,7 @@ def prune_build_dirs(directory, dirs, files, include_obj):
 
 def candidates(root, runner, deadline, now, include_obj=False):
     """A partial walk, recent file, tracked file or failed probe keeps the worktree."""
-    artifacts, size, visited = [], 0, 0
+    artifacts, nested, size, visited = [], [], 0, 0
     try:
         def walk_error(error):
             raise error
@@ -101,11 +103,12 @@ def candidates(root, runner, deadline, now, include_obj=False):
             if visited > 100000 or time.monotonic() >= deadline:
                 return [], 0, 'walk budget exhausted'
             for path in prune_build_dirs(Path(directory), dirs, files, include_obj):
-                artifacts.append(path)
+                path_size, holds_checkout = 0, False
                 for subdir, subdirs, names in os.walk(path, onerror=walk_error):
                     visited += 1
                     if visited > 100000 or time.monotonic() >= deadline:
                         return [], 0, 'walk budget exhausted'
+                    holds_checkout = holds_checkout or '.git' in subdirs or '.git' in names
                     subdirs[:] = [d for d in subdirs if not (Path(subdir) / d).is_symlink()]
                     for filename in names:
                         visited += 1
@@ -115,7 +118,14 @@ def candidates(root, runner, deadline, now, include_obj=False):
                         if entry.st_mtime > now - 3600:
                             return [], 0, f'{path.name} write within 60 min'
                         if stat.S_ISREG(entry.st_mode):
-                            size += entry.st_size
+                            path_size += entry.st_size
+                if holds_checkout:
+                    nested.append(path)
+                else:
+                    artifacts.append(path)
+                    size += path_size
+        if nested and not artifacts:
+            return [], 0, f'checkout inside {nested[0]}'
         if not artifacts:
             return [], 0, 'no bin or obj directories' if include_obj else 'no bin directories'
         tracked = runner(['git', '-C', str(root), 'ls-files', '-z', '--'] +
@@ -176,7 +186,14 @@ def opened_artifact(opened, artifacts):
     return next((path.name for p in opened for path in artifacts if within(p, path)), None)
 
 
-def sweep(roots, runner, apply=False, budget=60):
+def mount_reason(mounted, path):
+    if mounted is None:
+        return 'container mounts unknown'
+    return 'container bind mount' if mounted.overlaps(str(path)) else None
+
+
+def sweep(roots, runner, apply=False, budget=60, mounts=None):
+    """MOUNTS returns the path set of container mounts, or None when it is unknown."""
     limit = threshold()
     include_obj = include_obj_enabled()
     deadline = time.monotonic() + budget
@@ -230,6 +247,8 @@ def sweep(roots, runner, apply=False, budget=60):
         reason = 'idle bins and obj' if any(path.name == 'obj' for path in artifacts) else 'idle bins; obj kept'
         row.update(action='planned', reason=reason, bytes=size)
         if apply:
+            # mounts first: Docker can be slow, and the busy check must be the last one before deletion
+            mounted = mounts() if mounts else None
             current, reason = guards(runner)  # recheck after the potentially long scan
             if not reason:
                 busy, phases, opened = current
@@ -245,7 +264,7 @@ def sweep(roots, runner, apply=False, budget=60):
                 deleted = 0
                 for index, path in enumerate(artifacts):
                     try:
-                        reason = delete_candidate(path, remove_bin)
+                        reason = (mount_reason(mounted, path) if mounts else None) or delete_candidate(path, remove_bin)
                     except SweepInterrupted as stop:
                         interrupted_row(row, artifacts[index:], freed, deleted, deadline)
                         add_notes(rows)

@@ -1986,7 +1986,7 @@ class PhaseTests(unittest.TestCase):
         orphan = self.state / "heavy-9.json"  # Includes slots outside a lowered ceiling.
         orphan.write_text(json.dumps(dict(pgid=4242, token="orphan")))
         (self.state / "heavy-9.lock").touch()
-        with patch.object(pi_phase, "live_groups", return_value={4242}):
+        with patch.object(pi_phase, "live_groups", return_value={4242: None}):
             self.assertIsNone(self.memory_claim(admission=admission))
         with patch.object(pi_phase, "live_groups", return_value=set()):
             self.assertTrue(self.memory_claim(admission=admission))
@@ -2185,7 +2185,7 @@ class PhaseTests(unittest.TestCase):
         (self.state / "integration-1.lock").touch()
         pi_phase.save(self.state / "integration-1.json", dict(pgid=4242, kind="integration"))
         candidates = pi_phase.slot_paths(self.state, "integration", 2, 1, ())
-        with patch.object(pi_phase, "live_groups", return_value={4242}):
+        with patch.object(pi_phase, "live_groups", return_value={4242: None}):
             self.assertIsNone(pi_phase.claim(self.state, candidates, time.monotonic() + 2, lambda: False,
                                             integration_ceiling=1))
         with patch.object(pi_phase, "live_groups", return_value=set()):
@@ -2525,7 +2525,7 @@ class PhaseTests(unittest.TestCase):
         (self.state / "fast-0.lock").touch()
         pi_phase.save(self.state / "fast-0.json", dict(token="orphan", pgid=4242))
         fast = self.waiter("fast", fast=True)
-        with patch.object(pi_phase, "live_groups", return_value={4242}):
+        with patch.object(pi_phase, "live_groups", return_value={4242: None}):
             self.assertIsNone(self.fast_admit(fast))
         with patch.object(pi_phase, "live_groups", return_value=set()):
             self.assertEqual(self.fast_admit(fast)[0][0].name, "fast-0.lock")
@@ -2973,7 +2973,7 @@ class PhaseTests(unittest.TestCase):
                 fd = pi_phase.lock_file(lock)
                 self.assertIsNotNone(fd)
                 self.addCleanup(os.close, fd)
-        for live in (None, {42}):
+        for live in (None, {42: None}):
             with self.subTest(live=live), patch.object(pi_phase, "live_groups", return_value=live), \
                     redirect_stderr(io.StringIO()):
                 self.assertEqual(pi_phase.status(self.state, self.config), 0)
@@ -3164,7 +3164,7 @@ class PhaseTests(unittest.TestCase):
         for remaining in (.4, 2):
             with self.subTest(remaining=remaining), \
                     patch.object(pi_phase.time, "monotonic", return_value=10), \
-                    patch.object(pi_phase, "live_groups", return_value={pgid}) as snapshot:
+                    patch.object(pi_phase, "live_groups", return_value={pgid: None}) as snapshot:
                 deadline = 10 + remaining
                 self.assertIsNone(pi_phase.claim(self.state, candidates, deadline, lambda: False))
                 snapshot.assert_called_once_with(min(.5, deadline - 10))
@@ -3173,7 +3173,7 @@ class PhaseTests(unittest.TestCase):
                  "def snapshot(timeout):\n"
                  f"    with open({str(calls)!r}, 'a') as log: log.write('x')\n"
                  "    time.sleep(min(timeout, .2))\n"
-                 f"    return {{{pgid}}}\n"
+                 f"    return {{{pgid}: None}}\n"
                  "pi_phase.live_groups = snapshot")
         job, marker = self.patched_phase(probe_patch, queue=".4")
         code, output = self.done(job)
@@ -3197,7 +3197,7 @@ class PhaseTests(unittest.TestCase):
                  "    if json.loads(slot.read_text())['token'] == 'old':\n"
                  f"        slot.write_text(json.dumps({{'pgid': {owner.pid}, 'token': 'new'}}))\n"
                  "        return set()\n"
-                 f"    return {{{owner.pid}}}\n"
+                 f"    return {{{owner.pid}: None}}\n"
                  "pi_phase.live_groups = snapshot")
         job, marker = self.patched_phase(patch, queue=".35")
         code, output = self.done(job)
@@ -3211,7 +3211,7 @@ class PhaseTests(unittest.TestCase):
                  "def snapshot(timeout):\n"
                  "    os.kill(os.getpid(), signal.SIGTERM)\n"
                  "    time.sleep(min(timeout, .1))\n"
-                 f"    return {{{pgid}}}\n"
+                 f"    return {{{pgid}: None}}\n"
                  "pi_phase.live_groups = snapshot")
         start = time.monotonic()
         job, marker = self.patched_phase(patch, queue="1")

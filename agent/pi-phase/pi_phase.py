@@ -4,6 +4,7 @@ Only the child's own process group is signalled. Lock FDs stay in the supervisor
 metadata guards against orphaned producers and authenticated nested phases.
 """
 import argparse
+import calendar
 from collections import deque, namedtuple
 from datetime import datetime, timezone, timedelta
 import errno
@@ -1110,7 +1111,8 @@ def wait_eta(state, configuration, kind, request=None):
                 if resource not in free:
                     continue
                 data = metadata(path.with_suffix(".json"))
-                if not (readonly_busy(path) or data.get("unreadable") or live is None or lease_groups(data) & live):
+                if not (readonly_busy(path) or data.get("unreadable") or live is None
+                        or live_lease_groups(data, live)):
                     continue
                 free[resource] -= 1
                 running.add(data.get("token", path.stem))
@@ -2111,7 +2113,7 @@ def lease_running(path, prior, live):
         return True
     try:
         entry = metadata(path.with_suffix(".json"))
-        return entry != prior.get(path) or entry.get("unreadable") or bool(lease_groups(entry) & live)
+        return entry != prior.get(path) or entry.get("unreadable") or bool(live_lease_groups(entry, live))
     finally:
         unlock(fd)
 
@@ -2577,7 +2579,7 @@ def begin_test_attribution(state, token):
             if fd is not None:
                 unlock(fd)
             if (busy or entry.get("unreadable") or entry != prior.get(path, {})
-                    or live is None or lease_groups(entry) & live):
+                    or live is None or live_lease_groups(entry, live)):
                 solo = False
         save(state / "test-generation.json", {"token": token})
     return token if solo else None
@@ -3082,11 +3084,26 @@ def worktree_groups_alive(path, info, deadline=None):
         return True
     if deadline is None:
         return any(group_alive(group) is not False for group in groups)
-    pgids = set().union(*(lease_groups(group) for group in groups))
-    if not pgids:
+    if not any(lease_groups(group) for group in groups):
         return False
     live = live_groups(min(0.5, deadline() - time.monotonic()))
-    return live is None or bool(pgids & live)
+    return live is None or any(live_lease_groups(group, live) for group in groups)
+
+
+def lstart_environment():
+    """UTC, because a local lstart is ambiguous in the hour that repeats when daylight saving time ends."""
+    return dict(os.environ, LC_ALL="C", TZ="UTC0")
+
+
+def lstart_after(lstart, moment):
+    """True only when `lstart` (ps with lstart_environment) is proven later than `moment`. Unknown is False."""
+    if not lstart or type(moment) not in (int, float) or (type(moment) is float and not math.isfinite(moment)):
+        return False
+    try:
+        started = calendar.timegm(time.strptime(" ".join(lstart.split()), "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return False
+    return started > moment + 2  # lstart has one-second resolution.
 
 
 def process_started_after(pid, moment, timeout=2):
@@ -3095,11 +3112,10 @@ def process_started_after(pid, moment, timeout=2):
         return False
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=timeout, check=True, env=dict(os.environ, LC_ALL="C")).stdout.strip()
-        started = time.mktime(time.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y"))
-    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+                             timeout=timeout, check=True, env=lstart_environment()).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    return started > moment + 2  # lstart has one-second resolution.
+    return lstart_after(out, moment)
 
 
 def worktree_lease_alive(path, info, deadline=None):
@@ -3132,10 +3148,11 @@ class WorktreeLease:
 
     def publish(self, pgid):
         self.group_path.parent.mkdir(mode=0o700, exist_ok=True)
+        started = time.time()  # The group already runs: a leader that starts later has a reused id.
         # Each invocation has its own record: nested publishers cannot overwrite peers.
-        save(self.group_path, dict(token=self.info["token"], pgid=pgid))
+        save(self.group_path, dict(token=self.info["token"], pgid=pgid, started=started))
         if not self.inherited:
-            self.info["pgid"] = pgid
+            self.info.update(pgid=pgid, started=started)
             save(self.path.with_suffix(".json"), self.info)
 
     def retire_group(self):
@@ -3246,6 +3263,7 @@ def nested_group(state, holder, pgid, safe=None):
     """Preserve slot orphan guards even if the outer supervisor exits first."""
     if not holder:
         return True
+    started = time.time()  # The group already runs, but it is younger than the parent's own `started`.
     with open(state / "coordinator.lock", "a+b") as coordinator:
         fcntl.flock(coordinator, fcntl.LOCK_EX)
         if safe is None and any(
@@ -3258,11 +3276,14 @@ def nested_group(state, holder, pgid, safe=None):
             if info.get("token") != holder["token"]:
                 continue
             groups = set(info.get("nestedGroups", []))
+            starts = nested_starts(info)
             if safe is None:
                 groups.add(pgid)
+                starts[str(pgid)] = started
             elif safe:
                 groups.discard(pgid)
-            info["nestedGroups"] = sorted(groups)
+                starts.pop(str(pgid), None)
+            info.update(nestedGroups=sorted(groups), nestedStarted=starts)
             save(path, info)
     return True
 
@@ -3455,21 +3476,34 @@ def reap_missing_worktree(path):
     try:
         info_path = path.with_suffix(".json")
         info = metadata(info_path)
-        if worktree_root_missing(info) and not worktree_lease_alive(path, info):
+        if (worktree_root_missing(info) or not info_path.exists()) and not worktree_lease_alive(path, info):
             clear_worktree_groups(path)
             info_path.unlink(missing_ok=True)
+            # Without this folder, status can skip the lock. Only a nested publisher whose outer phase died and whose
+            # worktree is gone could lose the folder between its mkdir and save; it then fails before it starts.
+            try:
+                path.with_suffix(".groups").rmdir()
+            except OSError:
+                pass
     finally:
         os.close(fd)
 
 
 def worktree_status(state):
     owners = []
-    for path in sorted((state / "worktrees").glob("*.lock")):
+    try:
+        names = set(os.listdir(state / "worktrees"))
+    except FileNotFoundError:
+        names = set()
+    for path in sorted(state / "worktrees" / name for name in names if name.endswith(".lock")):
+        # A reaped worktree leaves only its lock file, so probing every one would grow with each worktree ever used.
+        if path.with_suffix(".json").name not in names and path.with_suffix(".groups").name not in names:
+            continue
         info = metadata(path.with_suffix(".json"))
         busy = readonly_busy(path)
         if busy or worktree_lease_alive(path, info):
             owners.append((info, not busy))
-        elif worktree_root_missing(info):
+        elif worktree_root_missing(info) or path.with_suffix(".json").name not in names:
             reap_missing_worktree(path)
     now = time.time()
     lines = []
@@ -3507,25 +3541,60 @@ def live_group_members(pgid, timeouts=(2,)):
 
 
 def live_groups(timeout):
-    """One bounded process-list snapshot for orphan guards."""
+    """One bounded process-list snapshot for orphan guards: {pgid: lstart of its live leader, or None}."""
     if timeout <= 0:
         return None
     try:
-        listing = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="],
-                                 capture_output=True, text=True, timeout=timeout, check=True).stdout
-        return {int(parts[1]) for line in listing.splitlines()
-                if len(parts := line.split()) >= 3 and not parts[2].startswith("Z")}
+        listing = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat=,lstart="], capture_output=True, text=True,
+                                 timeout=timeout, check=True, env=lstart_environment()).stdout
+        live = {}
+        for line in listing.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) < 3 or parts[2].startswith("Z"):
+                continue
+            pid, pgid = int(parts[0]), int(parts[1])
+            live.setdefault(pgid, None)
+            if pid == pgid and len(parts) == 4:
+                live[pgid] = parts[3]
+        return live
     except (OSError, ValueError, subprocess.SubprocessError):
         return None  # Unknown: never admit an orphaned slot on a failed probe.
 
 
+def nested_starts(info):
+    starts = info.get("nestedStarted")
+    return dict(starts) if isinstance(starts, dict) else {}
+
+
 def lease_groups(info):
-    return {pgid for pgid in [info.get("pgid"), *info.get("nestedGroups", [])]
-            if type(pgid) is int and pgid > 1}
+    """{pgid: when the lease recorded that group, or None if unknown}. Nested groups join after `started`."""
+    nested = nested_starts(info)
+    groups = {}
+    for pgid, moment in [(info.get("pgid"), info.get("started")),
+                         *((pgid, nested.get(str(pgid))) for pgid in info.get("nestedGroups", []))]:
+        if type(pgid) is int and pgid > 1:
+            groups[pgid] = None if pgid in groups else moment
+    return groups
+
+
+def live_lease_groups(info, live):
+    """Recorded groups that may still run. Only a leader proven younger than the record is a reused id."""
+    groups = lease_groups(info)
+    if live is None:
+        return set(groups)
+    return {pgid for pgid, moment in groups.items() if pgid in live and not lstart_after(live[pgid], moment)}
 
 
 def group_alive(info, timeouts=(2,)):
-    for pgid in lease_groups(info):
+    groups = lease_groups(info)
+    if any(moment is not None for moment in groups.values()):
+        # Membership and the live leader's identity must come from the same snapshot.
+        for timeout in timeouts:
+            live = live_groups(timeout)
+            if live is not None:
+                return bool(live_lease_groups(info, live))
+        return True  # No snapshot proved the recorded groups gone.
+    for pgid in groups:
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -3714,7 +3783,7 @@ def observe_high(state, deadline=None):
     if deadline is not None and observed:
         live = live_groups(min(0.5, deadline - time.monotonic()))
         if live is not None:
-            return {path: (data, bool(lease_groups(data) & live)) for path, (data, _) in observed.items()}
+            return {path: (data, bool(live_lease_groups(data, live))) for path, (data, _) in observed.items()}
     return observed
 
 
@@ -4122,7 +4191,7 @@ def claim(state, candidates, deadline, cancelled, waiter=None, limits=None, admi
             # A new owner may have changed metadata since our snapshot.
             # Never trust a stale negative process-list result for that owner.
             entry = metadata(path.with_suffix(".json"))
-            if entry != prior[path] or entry.get("unreadable") or lease_groups(entry) & live:
+            if entry != prior[path] or entry.get("unreadable") or live_lease_groups(entry, live):
                 unlock(fd)
                 continue
             available[path] = fd
@@ -4248,15 +4317,15 @@ def remove_lease(path):
         path.unlink(missing_ok=True)
 
 
-def stale_lease_groups(path, cutoff):
-    """Return groups to verify before reaping, or None if the locked slot must be kept."""
+def stale_lease(path, cutoff):
+    """Return the record whose groups to verify before reaping, or None if the locked slot must be kept."""
     record = path.with_suffix(".json")
     try:
         record.lstat()
     except FileNotFoundError:
         if (path.name.startswith("direct-") and path.name != LIGHT_SLOT
                 and path.stat().st_mtime < cutoff):
-            return set()  # Bare direct locks must pass the same snapshot check.
+            return {}  # Bare direct locks must pass the same snapshot check.
         return None
     data = metadata(record)
     started = data.get("started")
@@ -4264,19 +4333,19 @@ def stale_lease_groups(path, cutoff):
         return None  # Includes unreadable metadata, which has no start time.
     if not isinstance(data.get("nestedGroups", []), list):
         return None
-    return lease_groups(data)  # Retired records can still guard live nested groups.
+    return data  # Retired records can still guard live nested groups.
 
 
 def lock_stale_lease(path, cutoff):
     fd = lock_file(path)
     if fd is None:
         return None
-    groups = None
+    data = None
     try:
-        groups = stale_lease_groups(path, cutoff)
-        return (path, fd, groups) if groups is not None else None
+        data = stale_lease(path, cutoff)
+        return (path, fd, data) if data is not None else None
     finally:
-        if groups is None:
+        if data is None:
             unlock(fd)
 
 
@@ -4297,8 +4366,8 @@ def reap_stale_leases(state):
         live = live_groups(2) if stale else None
         if live is None:
             return
-        for path, _, groups in stale:
-            if groups & live:
+        for path, _, data in stale:
+            if live_lease_groups(data, live):
                 continue
             try:
                 remove_lease(path)
@@ -4483,7 +4552,7 @@ def host_budget_status(cpu, units, light):
     note(f"host budget: {cpu.mode} {units}/{ceiling} units; light={light}/1")
 
 
-def status(state, configuration=CONFIG):
+def status(state, configuration=CONFIG, active_only=False):
     settings = config(configuration)
     options = settings.options
     cap = options["max_high"]
@@ -4491,6 +4560,9 @@ def status(state, configuration=CONFIG):
     cpu = CpuBudget(CPU_BUDGET_DEFAULTS | options["cpu_budget"], options["msbuild_max_cpu"])
     show_budget = cpu.mode != "off" or options["memory_guard"]["mode"] != "off"
     if not state.exists():
+        if active_only:
+            note("no active phases")
+            return 0
         memory_status(settings)
         note("no active phases")
         note(f"fast=0/{fast_slots} queued=0")
@@ -4526,8 +4598,9 @@ def status(state, configuration=CONFIG):
     fast_running = units = light_running = 0
     used = dict(heavy=0, integration=0)
     for path, data, busy in owners:
-        groups = lease_groups(data)
-        orphan = not busy and (data.get("unreadable") or bool(groups and (live is None or groups & live)))
+        # A held lock keeps its groups; without one, a reused id is no longer this phase.
+        groups = lease_groups(data) if busy else live_lease_groups(data, live)
+        orphan = not busy and bool(data.get("unreadable") or groups)
         if not busy and not orphan:
             continue
         units += cpu.cost(path, data)
@@ -4545,7 +4618,7 @@ def status(state, configuration=CONFIG):
             producer = processes.get(data["pid"])
             if producer is None or producer[2].startswith("Z"):
                 lingering = sorted(pid for pid, (_, pgid, state) in processes.items()
-                                   if pgid in lease_groups(data) and not state.startswith("Z"))
+                                   if pgid in groups and not state.startswith("Z"))
                 phase_state = f"draining pids={','.join(map(str, lingering)) or 'none'}" + (
                     " orphan-group" if orphan else "")
         note(f"{data.get('kind', 'unknown')} {data.get('label', 'unknown')} "
@@ -4555,6 +4628,8 @@ def status(state, configuration=CONFIG):
              f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}")
     if not seen:
         note("no active phases")
+    if active_only:
+        return 0
     now = time.time()
     for rank, waiter in enumerate(waiters, 1):
         age = max(0, int(now - waiter["enqueued"]))
@@ -5493,7 +5568,9 @@ def main(argv=None, *, state=None, configuration=None):
     parser = PhaseParser(description="Bounded, cooperative local phase runner",
                                      formatter_class=argparse.RawDescriptionHelpFormatter, epilog=HELP_EPILOG)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("status", help="show leases, queue and priority grant (never command arguments)")
+    status_parser = commands.add_parser("status", help="show leases, queue and priority grant (never command arguments)")
+    status_parser.add_argument("--active", action="store_true",
+                               help="show running phases only; skips the queue and the slower worktree lock scan")
     reprioritizing = commands.add_parser("reprioritize", help="change an owned queued waiter's priority in place")
     reprioritizing.add_argument("target", metavar="pid|label", help="exact pid or unique label owned by your uid")
     reprioritizing.add_argument("--priority", choices=tuple(PRIORITIES), required=True)
@@ -5600,7 +5677,7 @@ def main(argv=None, *, state=None, configuration=None):
         if args.action == "wait":
             return wait_eta(state, configuration, args.kind, args)
         if args.action == "status":
-            return status(state, configuration)
+            return status(state, configuration, active_only=args.active)
         if args.action == "grant-priority":
             return grant_priority(state, args.uses, args.minutes)
         if args.action == "revoke-priority":
