@@ -116,6 +116,7 @@ Lanes are several coordinated sessions. See [Lanes](../README.md#parallel-sessio
 |---|---|---|---|
 | `lanes` | Creates and starts lanes and sends messages between them. Installed with `./install.sh --with lanes`. | `lanes --help` | [Lanes](../README.md#parallel-sessions-lanes) |
 | `inbox-watch` | Prints new message files addressed to a lane; used by `inbox-wake`. | `inbox-watch --help` | [source](../agent/bin/inbox-watch) |
+| `review-watch` | Prints open pull requests that ask you by name for a review, once per request for the whole machine, with the head commit to review. Read-only on GitHub; needs an allow list. | `review-watch --help` | [source](../agent/bin/review-watch) |
 | `holds` | Registers protective changes and asks the owner or coordinator to review them. | `holds --help` | [source](../agent/bin/holds) |
 | `lane-status` | Records whether a lane is working, waiting or closed. | `lane-status --help` | [source](../agent/bin/lane-status) |
 | `session-watchdog` | Notify-only detector for stuck pi sessions. Never kills anything. | `session-watchdog --help` | [source](../agent/bin/session-watchdog) |

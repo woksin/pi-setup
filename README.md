@@ -425,6 +425,7 @@ The lessons behind the global rules are in [docs/operating-lessons.md](docs/oper
 | `bin/dev-doctor`, `dev-doctor.example.json` | Bounded diagnostics and safe, fused cleanup for old exited/label-owned containers and temporary browsers. |
 | `bin/docker-guardian` | macOS: checks that Docker Desktop answers every 2 minutes, restarts it within a budget, removes dead containers and old build cache, only removes superseded semver tags/dangling old images under the narrow rule below. Run it from the launchd template in `launchd/`. |
 | `bin/inbox-watch`, `extensions/inbox-wake.ts` | Scan the inbox and wake lane main sessions automatically. Set `INBOX_DIR` to select the inbox. |
+| `bin/review-watch` | Reports open pull requests that ask you by name for a review, each request once. Use it with one `job_watch` to wake one session. Team requests are ignored. |
 | `bin/gpt-meter` | Read-only spend meter for OpenAI usage from session logs. |
 | `launchd/` | Templates for the `docker-guardian`, `pi-cleanup`, `secret-sweep` and `disk-growth` schedules (placeholders instead of my user name). |
 | `context-budget.json`, `efficiency.json`, `provider-fallback.json`, `subagents.json`, `mcp-adapter.json` | Default configs for the extensions and packages above. |
