@@ -113,14 +113,16 @@ class FormatterDriftTests(unittest.TestCase):
         text = self.render(dict(pid=me, pgid=me), True, {me: (1, me, "S")})
         self.assertEqual(self.parsed(text)["state"], "running")
 
-    def test_a_label_with_line_breaks_does_not_hide_the_phase(self):
+    def test_line_breaks_in_a_label_or_path_do_not_hide_the_phase_or_name_another_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
             state.mkdir()
             held = []
-            for name, kind, label in (("heavy-0", "build", "plain"), ("integration-0", "integration", "two\nlines\r\u2028end")):
+            for name, kind, label, cwd in (("heavy-0", "build", "plain", CWD),
+                                           ("heavy-1", "test", "path", "/work/a\nb"), ("heavy-2", "test", "end", "/work/a\n"),
+                                           ("integration-0", "integration", "two\nlines\r\u2028end", CWD)):
                 held.append(pi_phase.lock_file(state / f"{name}.lock"))
-                pi_phase.save(state / f"{name}.json", dict(token=name, kind=kind, label=label, cwd=CWD,
+                pi_phase.save(state / f"{name}.json", dict(token=name, kind=kind, label=label, cwd=cwd,
                                                            pid=os.getpid(), pgid=os.getpid()))
             out = io.StringIO()
             try:
@@ -129,7 +131,9 @@ class FormatterDriftTests(unittest.TestCase):
             finally:
                 for fd in held:
                     os.close(fd)
-            self.assertEqual([p["kind"] for p in phase_status.active_phases(out.getvalue())], ["build", "integration"])
+            # bin_sweep refuses to run on a path that is not absolute.
+            self.assertEqual([(p["kind"], p["cwd"]) for p in phase_status.active_phases(out.getvalue())],
+                             [("build", CWD), ("test", "?"), ("test", "?"), ("integration", CWD)])
 
     def test_orphan_group(self):
         text = self.render(dict(pid=42, pgid=4242), False, {42: (1, 4242, "S")}, live={4242})

@@ -4598,8 +4598,13 @@ def host_budget_status(cpu, units, light):
 
 
 def one_line(value):
-    """A label or path may contain line breaks; the status line is read line by line."""
+    """A label may contain line breaks; the status line is read line by line."""
     return "\\n".join(str(value).splitlines())
+
+
+def status_cwd(value):
+    """A path that does not fit on one line is unknown, never another path: cleanup decides by it."""
+    return value if value == one_line(value) else "?"
 
 
 def status(state, configuration=CONFIG, active_only=False):
@@ -4673,7 +4678,7 @@ def status(state, configuration=CONFIG, active_only=False):
                     " orphan-group" if orphan else "")
         nested = ",".join(nested_kinds_shown(data, groups))
         note(f"{data.get('kind', 'unknown')} {one_line(data.get('label', 'unknown'))} "
-             f"pid={data.get('pid', '?')} cwd={one_line(data.get('cwd', '?'))} "
+             f"pid={data.get('pid', '?')} cwd={status_cwd(data.get('cwd', '?'))} "
              f"elapsed={age}s {phase_state}"
              f"{' fast' if data.get('fast') or path.name.startswith('fast-') else ''}"
              f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}"
