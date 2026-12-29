@@ -55,6 +55,9 @@ LEVEL_WARN_PERCENT = 15
 # Distinct exit status: a descendant exceeded rss_cap_mb and the phase's process group was killed.
 EXIT_RSS_CAP = 76
 EXIT_WITHDRAWN = 77
+# Held by image cleanup (phase_status.py) while it checks the phases and removes one image. Not *.lock: those are leases.
+IMAGE_GUARD = "images.guard"
+IMAGE_GUARD_WAIT = 210.0  # more than one removal may take: status 20 s, inspect 60 s, rmi 120 s
 # Consecutive over-cap samples (same pid + start time) before the kill: ~45 s at the 15 s interval, so a
 # transient spike never kills a phase.
 OVER_CAP_SAMPLES = 3
@@ -3291,6 +3294,33 @@ def nested_group(state, holder, pgid, safe=None, kind=None):
     return True
 
 
+def wait_for_image_removal(state, cancelled, limit=IMAGE_GUARD_WAIT):
+    """Let image cleanup finish the image it is removing before an integration phase's command starts.
+
+    Call it when `status` already shows the phase: cleanup checks the status with the guard held, so it stops before
+    the next image. A guard that cannot be used or stays held never stops the phase.
+    """
+    deadline = time.monotonic() + limit
+    noted = False
+    try:
+        with open(state / IMAGE_GUARD, "a+b") as guard:
+            while not cancelled[0]:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    pass
+                if time.monotonic() >= deadline:
+                    note(f"image cleanup is still removing an image after {limit:g}s; starting anyway")
+                    return
+                if not noted:
+                    note("waiting for image cleanup to finish one image")
+                    noted = True
+                time.sleep(TICK)
+    except OSError as exc:
+        note(f"image guard unavailable ({exc}); starting without it")
+
+
 def worktree_waiters(state, readonly=False):
     waiters = []
     for path in (state / "worktrees" / "waiting").glob("*.json"):
@@ -5376,6 +5406,8 @@ def run(args, state, configuration, output=None):
             if not nested_group(state, worktree.holder, proc.pid, kind=args.kind):
                 note("parent phase released its slots during nested registration; command not started")
                 return 125
+            if args.kind == "integration":
+                wait_for_image_removal(state, cancelled)
             if cancelled[0]:
                 note("cancelled before execution; command not started")
                 if ledger:

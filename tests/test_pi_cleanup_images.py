@@ -11,6 +11,8 @@ from unittest.mock import patch
 from test_pi_cleanup import cleanup
 
 DAY = 86400
+IDLE = 'pi-phase: no active phases\n'
+INTEGRATION = 'pi-phase: integration x pid=1 cwd=/x elapsed=5s running\n'
 
 
 def stamp(days):
@@ -23,6 +25,7 @@ class Docker:
     def __init__(self, images, containers=(), grep=(0, '', ''), inspect_rc=0):
         self.images, self.containers, self.grep = images, list(containers), grep
         self.calls, self.inspect_rc = [], inspect_rc
+        self.phases = IDLE
         self.ids = {tag: image[0] for image in images for tag in image[1]}
 
     def inspect_line(self, image):
@@ -46,6 +49,8 @@ class Docker:
             return 0, 'Untagged', ''
         if cmd[:2] == ['git', 'grep']:
             return self.grep
+        if cmd[0].endswith('/pi-phase'):
+            return 0, self.phases, ''
         raise AssertionError(cmd)
 
     def rmis(self):
@@ -61,6 +66,19 @@ class ImageCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.checkout = type('C', (), {'path': str(tmp), 'exists': True})()
+        self.pi_phase = tmp / 'agent/bin/pi-phase'
+        self.image_removal = cleanup.PHASE_STATUS['image_removal']
+        guard = patch.dict(cleanup.PHASE_STATUS, image_removal=lambda _: self.image_removal(self.pi_phase))
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def apply(self, docker):
+        ctx = cleanup.Ctx(cleanup.parse_args([]))
+        ctx.checkouts = [self.checkout]
+        d = {'prunes': [], 'rmi': [], 'rmi_kept': [], 'error': None}
+        with patch.object(cleanup, 'run', side_effect=docker):
+            cleanup.apply_docker(ctx, d)
+        return d
 
     def plan(self, docker, pins=None, dev=2, checkouts=True, refs=None):
         if pins is not None:
@@ -217,22 +235,45 @@ class DevImageTests(ImageCase):
                 self.assertTrue(err)
 
     def test_r_apply_recompute_never_forces_and_skips_when_a_container_uses_the_image(self):
-        ctx = cleanup.Ctx(cleanup.parse_args([]))
-        ctx.checkouts = [self.checkout]
         docker = Docker([self.image(created=3)], containers=[('c1', 'sha256:a', 'x')])
-        d = {'prunes': [], 'rmi': [], 'rmi_kept': [], 'error': None}
-        with patch.object(cleanup, 'run', side_effect=docker):
-            cleanup.apply_docker(ctx, d)
+        self.apply(docker)
         self.assertEqual(docker.rmis(), [])
 
     def test_s_apply_removes_unused_dev_image_after_recompute(self):
-        ctx = cleanup.Ctx(cleanup.parse_args([]))
-        ctx.checkouts = [self.checkout]
         docker = Docker([self.image(created=3)])
-        d = {'prunes': [], 'rmi': [], 'rmi_kept': [], 'error': None}
-        with patch.object(cleanup, 'run', side_effect=docker):
-            cleanup.apply_docker(ctx, d)
+        self.apply(docker)
         self.assertEqual(docker.rmis(), [['docker', 'rmi', 'cratis/chronicle:19.114.0-development']])
+
+    def test_t_an_integration_phase_that_starts_between_two_images_keeps_the_rest(self):
+        docker = Docker([self.image('cratis/x:1-dev', iid='sha256:a'), self.image('cratis/y:1-dev', iid='sha256:b')])
+
+        def run(cmd, **kwargs):
+            if cmd[:2] == ['docker', 'rmi']:
+                docker.phases = INTEGRATION
+            return docker(cmd, **kwargs)
+        d = self.apply(run)
+        self.assertEqual(docker.rmis(), [['docker', 'rmi', 'cratis/x:1-dev']])
+        self.assertEqual(d['rmi'][0]['result'], 'removed')
+        self.assertTrue(d['rmi'][1]['result'].startswith('skipped: an integration phase'), d['rmi'][1])
+
+    def test_u_nothing_is_removed_while_the_image_guard_is_taken(self):
+        docker = Docker([self.image()])
+        with self.image_removal(self.pi_phase) as held:
+            self.assertTrue(held)
+            d = self.apply(docker)
+        self.assertEqual(docker.rmis(), [])
+        self.assertTrue(d['rmi'][0]['result'].startswith('skipped'), d['rmi'][0])
+
+    def test_v_the_guard_is_held_during_the_phase_check_and_the_removal(self):
+        docker, taken = Docker([self.image()]), []
+
+        def run(cmd, **kwargs):
+            if cmd[0].endswith('/pi-phase') or cmd[:2] == ['docker', 'rmi']:
+                with self.image_removal(self.pi_phase) as held:
+                    taken.append(held)
+            return docker(cmd, **kwargs)
+        self.apply(run)
+        self.assertEqual((taken, len(docker.rmis())), ([False, False], 1))
 
     def test_dev_flag_default_and_validation(self):
         self.assertEqual(cleanup.parse_args([]).dev_image_age_days, 2)

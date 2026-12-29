@@ -1,4 +1,8 @@
 """Parser for `pi-phase status` output, shared by dev-doctor, bin_sweep and docker-guardian."""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
 import re
 
 IDLE = 'pi-phase: no active phases'
@@ -38,3 +42,26 @@ def active_phases(text):
     if active:
         return active
     return [] if IDLE in lines else None
+
+
+@contextmanager
+def image_removal(pi_phase):
+    """Hold pi-phase's image guard while one image is checked and removed; yields False when it is not available.
+
+    Check the active phases inside the block. An integration phase shows itself in the status first and then waits
+    for the guard before its command starts, so either this check sees it, or the removal is done when it starts.
+    """
+    fd = None
+    try:
+        state = (Path(pi_phase).resolve().parent.parent / 'pi-phase' / 'pi_phase.py').resolve().parent / 'state'
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(state / 'images.guard', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = True
+    except OSError:
+        held = False
+    try:
+        yield held
+    finally:
+        if fd is not None:
+            os.close(fd)

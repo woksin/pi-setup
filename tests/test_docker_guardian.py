@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import stat
@@ -778,6 +779,18 @@ class CleanupTests(GuardianCase):
                     self.assertIn(reason, self.log_text())
                 else:
                     self.assertNotEqual(self.call_lines('docker rmi'), [], self.log_text())
+
+    def test_no_image_is_removed_while_the_image_guard_is_taken(self):
+        self.image_scenario()
+        image_removal = runpy.run_path(str(SCRIPT.with_name('phase_status.py')))['image_removal']
+        with image_removal(self.home / '.pi/agent/bin/pi-phase') as held:
+            self.assertTrue(held)
+            self.run_guardian()
+        self.assertEqual(self.call_lines('docker rmi'), [])
+        self.assertIn('images: stopped (image guard not available)', self.log_text())
+        self.set_state('last-gc', 0)
+        self.run_guardian()
+        self.assertEqual(self.call_lines('docker rmi'), ['docker rmi acme/app:1.0.0'])
 
     def test_unparseable_active_line_is_unknown_not_idle(self):
         self.image_scenario()

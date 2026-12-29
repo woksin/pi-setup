@@ -781,6 +781,7 @@ class NugetTrimTests(unittest.TestCase):
             self.version(name, "2.0.0")
         clock, deleted = [0.0], []
         self.ctx.args.nuget_keep_versions = 1
+        self.ctx.args.scheduled = True  # only a scheduled run rotates
 
         def remove(path, _cutoff):
             deleted.append(path)

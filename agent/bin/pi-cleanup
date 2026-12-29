@@ -1631,8 +1631,15 @@ def apply_docker(ctx: Ctx, d):
     if not ctx.ready():
         return
     plan_rmi_for(ctx, d)  # recompute: prunes may free images
-    for it in ctx.items(d["rmi"]):
-        remove_image(it)
+    pi_phase = Path(__file__).resolve().with_name("pi-phase")
+    for index, it in enumerate(ctx.items(d["rmi"])):
+        with PHASE_STATUS["image_removal"](pi_phase) as held:
+            if held and docker_phases_safe():
+                remove_image(it)
+                continue
+        for left in d["rmi"][index:]:
+            left["result"] = "skipped: an integration phase runs or starts, or the phase state is unknown"
+        break
 
 
 def remove_image(it):
@@ -2997,9 +3004,9 @@ def apply_scheduled_nuget(ctx, it):
             if batch.get("incomplete"):
                 it["incomplete"] = True
                 break
+        rotation_advance("nuget", vd, ctx.deadline.notes)
         if not ctx.ready():
             break
-        rotation_advance("nuget", vd, ctx.deadline.notes)
         now = time.monotonic()
         if now - last_progress >= 15:
             progress(f"caches: nuget packages trim checked={checked} deleted={it['result']['deleted']}")

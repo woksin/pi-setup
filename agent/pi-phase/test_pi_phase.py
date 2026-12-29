@@ -1,4 +1,5 @@
 """Synthetic bounded subprocess tests: no builds, network, Docker or CI."""
+import fcntl
 import json
 import hashlib
 import io
@@ -3318,6 +3319,35 @@ class PhaseTests(unittest.TestCase):
                 self.assertEqual(code, 0, output)
                 lines = [line for line in output.splitlines() if " elapsed=" in line and " policy=" in line]
                 self.assertEqual([line.endswith(" nested=integration") for line in lines], [True, False], output)
+
+    def test_an_integration_phase_waits_until_image_cleanup_is_done_with_one_image(self):
+        marker = self.root / "started"
+        command = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+        self.state.mkdir(exist_ok=True)
+        with open(self.state / pi_phase.IMAGE_GUARD, "w") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            self.assertEqual(self.done(self.run_phase(command=command))[0], 0)  # Other kinds do not wait.
+            marker.unlink()
+            phase = self.run_phase(kind="integration", timeout="10", command=command)
+            # Cleanup must see the phase before it can take the guard for the next image.
+            self.wait_for(lambda: "pi-phase: integration " in self.done(self.start("status", "--active"))[1], 10)
+            time.sleep(.5)
+            self.assertFalse(marker.exists())
+            fcntl.flock(guard, fcntl.LOCK_UN)
+            code, output = self.done(phase, 12)
+        self.assertEqual(code, 0, output)
+        self.assertIn("waiting for image cleanup", output)
+        self.assertTrue(marker.exists())
+
+    def test_a_held_or_unusable_image_guard_never_stops_a_phase(self):
+        self.state.mkdir(exist_ok=True)
+        with open(self.state / pi_phase.IMAGE_GUARD, "w") as guard, redirect_stdout(io.StringIO()) as notes:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            pi_phase.wait_for_image_removal(self.state, [0], limit=.1)
+            pi_phase.wait_for_image_removal(self.state, [signal.SIGTERM])  # A cancelled phase does not wait.
+            pi_phase.wait_for_image_removal(self.root / "missing", [0])
+        self.assertIn("starting anyway", notes.getvalue())
+        self.assertIn("starting without it", notes.getvalue())
 
     @patch.dict(os.environ, PI_PHASE_WORKTREE_LOCK="1")
     def test_unrelated_process_cannot_forge_nested_holder(self):
