@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pi-setup-source-sha256: 99e4e68ec3deaa6637cdc348a6c16b0f8a6239f94dae948b8d133f78dac1b0f4
+// pi-setup-source-sha256: 8d35a057e5df95f50b005ace2920735118f6a52f2a9c8a2d7326dc41e56c1bad
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1041,7 +1041,7 @@ async function ownedPhase(cwd, ctx) {
   if (result3.code !== 0 || result3.timedOut) throw new Error("pi-phase status unknown");
   return result3.stdout.split("\n").some((line) => {
     const match = / pid=\d+ cwd=(.+) elapsed=\d+s (?:running|orphan-group)\b/.exec(line);
-    return match !== null && (match[1] === cwd || match[1].startsWith(cwd + "/"));
+    return match !== null && (match[1] === "?" || match[1] === cwd || match[1].startsWith(cwd + "/"));
   });
 }
 async function childWork(pid, cwd, ctx) {

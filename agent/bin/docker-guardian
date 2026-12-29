@@ -83,6 +83,7 @@ snapshot(){ local f="${LOG%/*}/docker-guardian-snapshots.log"
 # Narrow image cleanup: no force/prune, fail closed on missing inventory or phase state.
 # Both modes run in a dl subshell; exec lets its outer deadline signal Python directly.
 image_cleanup(){ exec python3 - "$1" "$S/pinned.txt" "$HOME/.pi/agent/bin/pi-phase" "$(cd "$(dirname "$0")" && pwd)/phase_status.py" "${2:-}" <<'PY'
+import contextlib
 import datetime as dt
 import fnmatch
 import json
@@ -140,11 +141,18 @@ def phase_block_reason():
         phases = None
     if phases is None:
         return 'phase-status unparseable'
-    if any(phase['kind'] == 'integration' for phase in phases):
+    kinds = {kind for phase in phases for kind in (phase['kind'], *phase['nested'])}
+    if 'integration' in kinds:
         return 'integration phase active'
-    if any(phase['kind'] not in ('build', 'test', 'ci') for phase in phases):
+    if kinds - {'build', 'test', 'ci'}:
         return 'unsupported phase kind active'
     return None
+
+def image_removal():
+    try:
+        return runpy.run_path(phase_parser)['image_removal'](pi_phase)
+    except (OSError, KeyError, SyntaxError, ValueError):
+        return contextlib.nullcontext(False)
 
 def decode(output):
     try:
@@ -361,23 +369,24 @@ def remove(candidates):
 
 def remove_while_safe(candidates):
     for ref, iid in candidates:
-        reason = phase_block_reason()
-        if reason:
-            print(f'images: stopped ({reason})')
-            break
-        current_used = used_images()
-        if current_used is None:
-            print('images: stopped (container inventory unknown)')
-            break
-        if iid in current_used:
-            continue
-        current = decode(run(['docker', 'image', 'inspect', ref]))
-        if not isinstance(current, list) or len(current) != 1 or current[0].get('Id') != iid:
-            continue  # Tag changed since the snapshot.
-        if run(['docker', 'rmi', ref]) is not None:
-            print('images: removed ' + ref + ' (' + iid + ')')
-        else:
-            print('images: kept ' + ref + ' (rmi refused/unknown)')
+        with image_removal() as held:
+            reason = phase_block_reason() if held else 'image guard not available'
+            if reason:
+                print(f'images: stopped ({reason})')
+                break
+            current_used = used_images()
+            if current_used is None:
+                print('images: stopped (container inventory unknown)')
+                break
+            if iid in current_used:
+                continue
+            current = decode(run(['docker', 'image', 'inspect', ref]))
+            if not isinstance(current, list) or len(current) != 1 or current[0].get('Id') != iid:
+                continue  # Tag changed since the snapshot.
+            if run(['docker', 'rmi', ref]) is not None:
+                print('images: removed ' + ref + ' (' + iid + ')')
+            else:
+                print('images: kept ' + ref + ' (rmi refused/unknown)')
 
 def main():
     recent = record_usage()  # before every skip, so busy periods are recorded too

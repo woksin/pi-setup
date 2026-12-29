@@ -60,9 +60,10 @@ async function ownedPhase(cwd: string, ctx: LanesCtx): Promise<boolean> {
   const result = await ctx.run(phase, ["status"], { timeoutMs: 4000 });
   if (result.code !== 0 || result.timedOut) throw new Error("pi-phase status unknown");
   // Status includes detached phase groups; ownership is the exact lane worktree (or a subdirectory).
+  // A directory shown as "?" can be this worktree, so it counts as owned.
   return result.stdout.split("\n").some(line => {
     const match = / pid=\d+ cwd=(.+) elapsed=\d+s (?:running|orphan-group)\b/.exec(line);
-    return match !== null && (match[1] === cwd || match[1].startsWith(cwd + "/"));
+    return match !== null && (match[1] === "?" || match[1] === cwd || match[1].startsWith(cwd + "/"));
   });
 }
 export async function childWork(pid: number, cwd: string, ctx: LanesCtx): Promise<{ busy: boolean; helpers: string[] }> {

@@ -117,7 +117,7 @@ def phase_state(runner):
     if output is None:
         return None
     phases = runpy.run_path(str(Path(__file__).resolve().with_name('phase_status.py')))['active_phases'](output)
-    return None if phases is None else [phase['kind'] for phase in phases]
+    return None if phases is None else [kind for phase in phases for kind in (phase['kind'], *phase['nested'])]
 
 
 def processes(runner):

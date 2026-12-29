@@ -1489,7 +1489,8 @@ def docker_phases_safe():
         phases = PHASE_STATUS["active_phases"](out)
     except Exception:
         return False
-    return phases is not None and all(phase["kind"] in ("build", "test", "ci") for phase in phases)
+    return phases is not None and all(
+        kind in ("build", "test", "ci") for phase in phases for kind in (phase["kind"], *phase["nested"]))
 
 
 def nuget_busy_reason():
@@ -1630,29 +1631,45 @@ def apply_docker(ctx: Ctx, d):
     if not ctx.ready():
         return
     plan_rmi_for(ctx, d)  # recompute: prunes may free images
-    for it in ctx.items(d["rmi"]):
-        remove_image(it)
+    for index, it in enumerate(ctx.items(d["rmi"])):
+        if not remove_image(it):
+            for left in d["rmi"][index + 1:]:
+                left["result"] = PHASE_SKIP
+            break
+
+
+PHASE_SKIP = "skipped: an integration phase runs or starts, or the phase state is unknown"
 
 
 def remove_image(it):
-    """`docker rmi` (never -f). Dev items are removed per tag, and only while the tag still points at the planned image."""
+    """`docker rmi` (never -f). Dev items are removed per tag, and only while the tag still points at the planned image.
+
+    The guard and the phase check cover one `docker rmi` at a time, because a starting integration phase waits only
+    for a bounded time. Returns False when the phases do not allow more removals.
+    """
+    pi_phase = Path(__file__).resolve().with_name("pi-phase")
     per_tag = it.get("dev") or it.get("per_tag")
-    for target in it["refs"] if per_tag else [it["id"]]:
-        if per_tag:
-            rc, out, e = run(["docker", "image", "inspect", "-f", "{{.Id}}", target], timeout=60)
-            if rc != 0 or out.strip() != it["id"]:
-                it["result"] = f"skipped: {target} changed or gone"
-                return
-        rc, out, e = run(["docker", "rmi", target], timeout=120)
+    for done, target in enumerate(it["refs"] if per_tag else [it["id"]]):
+        with PHASE_STATUS["image_removal"](pi_phase) as held:
+            if not held or not docker_phases_safe():
+                it["result"] = PHASE_SKIP + (f"; {done} of {len(it['refs'])} tags removed" if done else "")
+                return False
+            if per_tag:
+                rc, out, e = run(["docker", "image", "inspect", "-f", "{{.Id}}", target], timeout=60)
+                if rc != 0 or out.strip() != it["id"]:
+                    it["result"] = f"skipped: {target} changed or gone"
+                    return True
+            rc, out, e = run(["docker", "rmi", target], timeout=120)
         if rc == 0:
             it["result"] = "removed"
         elif re.search(r"dependent child|must be forced|in use|conflict|being used", e):
             it["result"] = "skipped: " + e.strip().splitlines()[-1][:120]
-            return
+            return True
         else:
             it["result"] = "failed: " + e.strip()[:150]
             it["failed"] = True
-            return
+            return True
+    return True
 
 
 # ----------------------------------------------------------------------------
@@ -2996,9 +3013,9 @@ def apply_scheduled_nuget(ctx, it):
             if batch.get("incomplete"):
                 it["incomplete"] = True
                 break
+        rotation_advance("nuget", vd, ctx.deadline.notes)
         if not ctx.ready():
             break
-        rotation_advance("nuget", vd, ctx.deadline.notes)
         now = time.monotonic()
         if now - last_progress >= 15:
             progress(f"caches: nuget packages trim checked={checked} deleted={it['result']['deleted']}")

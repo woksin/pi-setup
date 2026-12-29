@@ -55,6 +55,9 @@ LEVEL_WARN_PERCENT = 15
 # Distinct exit status: a descendant exceeded rss_cap_mb and the phase's process group was killed.
 EXIT_RSS_CAP = 76
 EXIT_WITHDRAWN = 77
+# Held by image cleanup (phase_status.py) while it checks the phases and removes one image. Not *.lock: those are leases.
+IMAGE_GUARD = "images.guard"
+IMAGE_GUARD_WAIT = 210.0  # more than one removal may take: status 20 s, inspect 60 s, rmi 120 s
 # Consecutive over-cap samples (same pid + start time) before the kill: ~45 s at the 15 s interval, so a
 # transient spike never kills a phase.
 OVER_CAP_SAMPLES = 3
@@ -3259,7 +3262,7 @@ def holder_environment(state, root, held, token, environment, holder=None):
     return environment
 
 
-def nested_group(state, holder, pgid, safe=None):
+def nested_group(state, holder, pgid, safe=None, kind=None):
     """Preserve slot orphan guards even if the outer supervisor exits first."""
     if not holder:
         return True
@@ -3277,15 +3280,45 @@ def nested_group(state, holder, pgid, safe=None):
                 continue
             groups = set(info.get("nestedGroups", []))
             starts = nested_starts(info)
+            kinds = nested_kinds(info)
             if safe is None:
                 groups.add(pgid)
                 starts[str(pgid)] = started
+                kinds[str(pgid)] = kind
             elif safe:
                 groups.discard(pgid)
                 starts.pop(str(pgid), None)
-            info.update(nestedGroups=sorted(groups), nestedStarted=starts)
+                kinds.pop(str(pgid), None)
+            info.update(nestedGroups=sorted(groups), nestedStarted=starts, nestedKinds=kinds)
             save(path, info)
     return True
+
+
+def wait_for_image_removal(state, cancelled, limit=IMAGE_GUARD_WAIT):
+    """Let image cleanup finish the image it is removing before an integration phase's command starts.
+
+    Call it when `status` already shows the phase: cleanup checks the status with the guard held, so it stops before
+    the next image. A guard that cannot be used or stays held never stops the phase.
+    """
+    deadline = time.monotonic() + limit
+    noted = False
+    try:
+        with open(state / IMAGE_GUARD, "a+b") as guard:
+            while not cancelled[0]:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    pass
+                if time.monotonic() >= deadline:
+                    note(f"image cleanup is still removing an image after {limit:g}s; starting anyway")
+                    return
+                if not noted:
+                    note("waiting for image cleanup to finish one image")
+                    noted = True
+                time.sleep(TICK)
+    except OSError as exc:
+        note(f"image guard unavailable ({exc}); starting without it")
 
 
 def worktree_waiters(state, readonly=False):
@@ -3564,6 +3597,18 @@ def live_groups(timeout):
 def nested_starts(info):
     starts = info.get("nestedStarted")
     return dict(starts) if isinstance(starts, dict) else {}
+
+
+def nested_kinds(info):
+    kinds = info.get("nestedKinds")
+    return dict(kinds) if isinstance(kinds, dict) else {}
+
+
+def nested_kinds_shown(info, groups):
+    """Kinds of the nested phases among `groups`; `unknown` when a record does not say, so readers can stay careful."""
+    kinds = nested_kinds(info)
+    shown = {kinds.get(str(pgid)) for pgid in info.get("nestedGroups", []) if pgid in groups}
+    return sorted(kind if kind in KINDS else "unknown" for kind in shown)
 
 
 def lease_groups(info):
@@ -3863,6 +3908,8 @@ def register_waiter(state, args, token, *, display_direct=False):
                     policy=getattr(args, "policy", "queued"), source=getattr(args, "source", "default"))
         if getattr(args, "fast", False):
             data["fast"] = True
+        if type(getattr(args, "workers", None)) is int:
+            data["workers"] = args.workers  # Lets later waiters price this one as it prices itself.
         if not direct and getattr(args, "expected", None) is not None:
             # Rank fields are written once, here, so every scan computes one total order.
             data.update(expected=float(args.expected), basis=getattr(args, "basis", "default"),
@@ -4062,8 +4109,10 @@ def record_candidate(scan, waiter, free, candidate):
         record_order(scan, waiter, free)
 
 
-def ordered_candidate(state, available, token, cancelled, scan=None):
-    """Reserve satisfiable earlier waiters virtually; blocked ones take nothing."""
+def ordered_candidate(state, available, token, cancelled, scan=None, ahead=None):
+    """Reserve satisfiable earlier waiters virtually; blocked ones take nothing.
+
+    `ahead` collects those earlier waiters with the paths they would take."""
     pools = {key: sorted(p for p in available if p.name.startswith(key + "-"))
              for key in ("heavy", "integration", "fast")}
     free = {key: list(paths) for key, paths in pools.items()}
@@ -4072,6 +4121,8 @@ def ordered_candidate(state, available, token, cancelled, scan=None):
         if waiter.get("token") == token:
             record_candidate(scan, waiter, free, candidate)
             return candidate
+        if candidate and ahead is not None:
+            ahead.append((waiter, candidate))
         for path in candidate:
             pools[path.name.split("-", 1)[0]].pop(0)
     return []
@@ -4211,15 +4262,18 @@ def claim(state, candidates, deadline, cancelled, waiter=None, limits=None, admi
                     observe_verdict(scan, "cpu", cpu_verdict(cpu, state, available, prior, live, candidates[0], load))
                 return None
             scan["wouldHold"] = f"host:{host}"  # observe mode: report, never hold
+        ahead = []
         eligible = (burst_available(state, available, prior, live, integration_ceiling)
                     if integration_ceiling is not None else available)
         if waiter is not None:
             candidate = ordered_candidate(state, eligible, waiter,
-                                          lambda: cancelled() or time.monotonic() >= deadline, scan)
+                                          lambda: cancelled() or time.monotonic() >= deadline, scan, ahead)
         else:
             candidate = next((c for c in candidates if all(p in eligible for p in c)), [])
             if not candidate:
                 scan.update(reason="slots", hold="light direct cap (1)" if light else "slots")
+        if cpu and cpu.mode == "enforce" and candidate and ahead:
+            candidate = after_reserved_units(cpu, state, candidate, ahead, available, prior, live, scan)
         if cpu and (candidate or candidates):
             candidate = budget_candidate(cpu, state, candidate, candidates[0] if candidates else candidate,
                                          available, prior, live, load, light, scan)
@@ -4258,6 +4312,45 @@ def minimum_units(cpu, candidates, limits, waiter):
     if waiter.get("fast") and fast and fast["slots"]:
         prices.append(cpu.need([Path("fast-0.lock")]))  # Fast can also fall back to heavy.
     return min(prices, default=None)
+
+
+def after_reserved_units(cpu, state, candidate, ahead, available, prior, live, scan):
+    """Keep CPU units for the first aged waiter ahead, so that smaller later ones cannot pass it forever.
+
+    Held only here, never counted as running: the ceiling stays the same. Three cases pass, because waiting would
+    cost more than it gives: the fast lane (few, short and small), a phase started by a running phase (which cannot
+    end before it), and units that running phases cannot give back (orphan groups may live for days)."""
+    def fast(paths):
+        return all(path.name.startswith("fast-") for path in paths)
+    if fast(candidate):
+        return candidate
+    now = time.time()
+    first = next(((waiter, wanted) for waiter, wanted in ahead if not fast(wanted)
+                  and (now >= waiter_age_at(waiter) or low_promoted(waiter, now))), None)
+    if first is None:
+        return candidate
+    waiter, wanted = first
+    reserved = sum(cpu.cost(path, waiter) for path in wanted)
+    need, orphaned = cpu.need(candidate), 0
+    outer = os.environ.get(HOLDER_ENV)
+    for path in state.glob("*.lock"):
+        if not path.name.startswith(tuple(pool + "-" for pool in CPU_POOLS)) or path in available:
+            continue
+        entry = metadata(path.with_suffix(".json"))
+        if outer and entry.get("token") == outer and lease_running(path, prior, live):
+            return candidate
+        fd = lock_file(path)
+        if fd is not None:
+            unlock(fd)
+            orphaned += cpu.cost(path, entry) if live_lease_groups(entry, live) else 0
+    if not need or orphaned + reserved > cpu.max_units:
+        return candidate
+    used = cpu.running_units(state, available, prior, live)
+    if used + reserved + need <= cpu.max_units:
+        return candidate
+    scan.update(reason="order", hold=f"cpu budget {used}+{need}/{cpu.max_units} units, "
+                                     f"{reserved} reserved for an earlier phase")
+    return []
 
 
 def budget_candidate(cpu, state, candidate, probe, available, prior, live, load, light, scan):
@@ -4552,6 +4645,16 @@ def host_budget_status(cpu, units, light):
     note(f"host budget: {cpu.mode} {units}/{ceiling} units; light={light}/1")
 
 
+def one_line(value):
+    """A label may contain line breaks; the status line is read line by line."""
+    return "\\n".join(str(value).splitlines())
+
+
+def status_cwd(value):
+    """A path that does not fit on one line is unknown, never another path: cleanup decides by it."""
+    return value if value == one_line(value) else "?"
+
+
 def status(state, configuration=CONFIG, active_only=False):
     settings = config(configuration)
     options = settings.options
@@ -4621,11 +4724,13 @@ def status(state, configuration=CONFIG, active_only=False):
                                    if pgid in groups and not state.startswith("Z"))
                 phase_state = f"draining pids={','.join(map(str, lingering)) or 'none'}" + (
                     " orphan-group" if orphan else "")
-        note(f"{data.get('kind', 'unknown')} {data.get('label', 'unknown')} "
-             f"pid={data.get('pid', '?')} cwd={data.get('cwd', '?')} "
+        nested = ",".join(nested_kinds_shown(data, groups))
+        note(f"{data.get('kind', 'unknown')} {one_line(data.get('label', 'unknown'))} "
+             f"pid={data.get('pid', '?')} cwd={status_cwd(data.get('cwd', '?'))} "
              f"elapsed={age}s {phase_state}"
              f"{' fast' if data.get('fast') or path.name.startswith('fast-') else ''}"
-             f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}")
+             f" policy={data.get('policy', 'queued')} source={data.get('source', 'default')}"
+             f"{f' nested={nested}' if nested else ''}")
     if not seen:
         note("no active phases")
     if active_only:
@@ -5154,6 +5259,7 @@ def run(args, state, configuration, output=None):
             ledger.record["workersSource"] = workers_source
             if workers is not None:
                 ledger.record["workers"] = workers
+        admission_args.workers = workers
         identity = work_identity(os.getcwd(), original_command, args.kind)
         warm = obj_warmth(os.getcwd()) if args.kind in ("build", "test") else None
         if ledger and warm is not None:
@@ -5356,9 +5462,11 @@ def run(args, state, configuration, output=None):
                                fast=admission_args.fast, policy=admission_args.policy, source=admission_args.source,
                                **({"workers": workers} if workers is not None else {})))
             worktree.publish(proc.pid)
-            if not nested_group(state, worktree.holder, proc.pid):
+            if not nested_group(state, worktree.holder, proc.pid, kind=args.kind):
                 note("parent phase released its slots during nested registration; command not started")
                 return 125
+            if args.kind == "integration":
+                wait_for_image_removal(state, cancelled)
             if cancelled[0]:
                 note("cancelled before execution; command not started")
                 if ledger:
