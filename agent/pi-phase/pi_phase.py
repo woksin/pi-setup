@@ -3908,6 +3908,8 @@ def register_waiter(state, args, token, *, display_direct=False):
                     policy=getattr(args, "policy", "queued"), source=getattr(args, "source", "default"))
         if getattr(args, "fast", False):
             data["fast"] = True
+        if type(getattr(args, "workers", None)) is int:
+            data["workers"] = args.workers  # Lets later waiters price this one as it prices itself.
         if not direct and getattr(args, "expected", None) is not None:
             # Rank fields are written once, here, so every scan computes one total order.
             data.update(expected=float(args.expected), basis=getattr(args, "basis", "default"),
@@ -4107,8 +4109,10 @@ def record_candidate(scan, waiter, free, candidate):
         record_order(scan, waiter, free)
 
 
-def ordered_candidate(state, available, token, cancelled, scan=None):
-    """Reserve satisfiable earlier waiters virtually; blocked ones take nothing."""
+def ordered_candidate(state, available, token, cancelled, scan=None, ahead=None):
+    """Reserve satisfiable earlier waiters virtually; blocked ones take nothing.
+
+    `ahead` collects those earlier waiters with the paths they would take."""
     pools = {key: sorted(p for p in available if p.name.startswith(key + "-"))
              for key in ("heavy", "integration", "fast")}
     free = {key: list(paths) for key, paths in pools.items()}
@@ -4117,6 +4121,8 @@ def ordered_candidate(state, available, token, cancelled, scan=None):
         if waiter.get("token") == token:
             record_candidate(scan, waiter, free, candidate)
             return candidate
+        if candidate and ahead is not None:
+            ahead.append((waiter, candidate))
         for path in candidate:
             pools[path.name.split("-", 1)[0]].pop(0)
     return []
@@ -4256,15 +4262,18 @@ def claim(state, candidates, deadline, cancelled, waiter=None, limits=None, admi
                     observe_verdict(scan, "cpu", cpu_verdict(cpu, state, available, prior, live, candidates[0], load))
                 return None
             scan["wouldHold"] = f"host:{host}"  # observe mode: report, never hold
+        ahead = []
         eligible = (burst_available(state, available, prior, live, integration_ceiling)
                     if integration_ceiling is not None else available)
         if waiter is not None:
             candidate = ordered_candidate(state, eligible, waiter,
-                                          lambda: cancelled() or time.monotonic() >= deadline, scan)
+                                          lambda: cancelled() or time.monotonic() >= deadline, scan, ahead)
         else:
             candidate = next((c for c in candidates if all(p in eligible for p in c)), [])
             if not candidate:
                 scan.update(reason="slots", hold="light direct cap (1)" if light else "slots")
+        if cpu and cpu.mode == "enforce" and candidate and ahead:
+            candidate = after_reserved_units(cpu, state, candidate, ahead, available, prior, live, scan)
         if cpu and (candidate or candidates):
             candidate = budget_candidate(cpu, state, candidate, candidates[0] if candidates else candidate,
                                          available, prior, live, load, light, scan)
@@ -4303,6 +4312,45 @@ def minimum_units(cpu, candidates, limits, waiter):
     if waiter.get("fast") and fast and fast["slots"]:
         prices.append(cpu.need([Path("fast-0.lock")]))  # Fast can also fall back to heavy.
     return min(prices, default=None)
+
+
+def after_reserved_units(cpu, state, candidate, ahead, available, prior, live, scan):
+    """Keep CPU units for the first aged waiter ahead, so that smaller later ones cannot pass it forever.
+
+    Held only here, never counted as running: the ceiling stays the same. Three cases pass, because waiting would
+    cost more than it gives: the fast lane (few, short and small), a phase started by a running phase (which cannot
+    end before it), and units that running phases cannot give back (orphan groups may live for days)."""
+    def fast(paths):
+        return all(path.name.startswith("fast-") for path in paths)
+    if fast(candidate):
+        return candidate
+    now = time.time()
+    first = next(((waiter, wanted) for waiter, wanted in ahead if not fast(wanted)
+                  and (now >= waiter_age_at(waiter) or low_promoted(waiter, now))), None)
+    if first is None:
+        return candidate
+    waiter, wanted = first
+    reserved = sum(cpu.cost(path, waiter) for path in wanted)
+    need, orphaned = cpu.need(candidate), 0
+    outer = os.environ.get(HOLDER_ENV)
+    for path in state.glob("*.lock"):
+        if not path.name.startswith(tuple(pool + "-" for pool in CPU_POOLS)) or path in available:
+            continue
+        entry = metadata(path.with_suffix(".json"))
+        if outer and entry.get("token") == outer and lease_running(path, prior, live):
+            return candidate
+        fd = lock_file(path)
+        if fd is not None:
+            unlock(fd)
+            orphaned += cpu.cost(path, entry) if live_lease_groups(entry, live) else 0
+    if not need or orphaned + reserved > cpu.max_units:
+        return candidate
+    used = cpu.running_units(state, available, prior, live)
+    if used + reserved + need <= cpu.max_units:
+        return candidate
+    scan.update(reason="order", hold=f"cpu budget {used}+{need}/{cpu.max_units} units, "
+                                     f"{reserved} reserved for an earlier phase")
+    return []
 
 
 def budget_candidate(cpu, state, candidate, probe, available, prior, live, load, light, scan):
@@ -5211,6 +5259,7 @@ def run(args, state, configuration, output=None):
             ledger.record["workersSource"] = workers_source
             if workers is not None:
                 ledger.record["workers"] = workers
+        admission_args.workers = workers
         identity = work_identity(os.getcwd(), original_command, args.kind)
         warm = obj_warmth(os.getcwd()) if args.kind in ("build", "test") else None
         if ledger and warm is not None:
