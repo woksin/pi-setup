@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 const QUERY = 'is:pr is:open draft:false archived:false user-review-requested:@me';
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const OUTAGE_MS = 30 * 60_000;
+// Each open request costs two or more calls; this and the single search page bound a check.
+const MAX_CHECKED = 30;
 
 export const HELP = `Usage: review-watch --allow OWNER/REPO[,OWNER/*...] [--list]
 Report open pull requests that ask you BY NAME for a review. Read-only on GitHub (requires authenticated gh).
@@ -15,7 +17,8 @@ Requests to a team are ignored: CODEOWNERS can create them automatically. Each r
 is reported once for all sessions on this machine, one request per run; a new request after
 an earlier one is reported again. Drafts are reported when they become ready for review.
 Titles are left out: they are other people's text. When GitHub could not be read for 30
-minutes, that is reported once too.
+minutes, that is reported once too. A check reads the 100 most recently updated search
+results and looks at up to 30 allowed pull requests; if more are open, it says so.
 
 Options:
   --allow LIST   repositories to report, comma separated; OWNER/* allows all of an owner's
@@ -87,11 +90,13 @@ async function readRequest({ repo: listed, number }, me, allow, api) {
 }
 
 export async function collect({ allow }, api) {
-  const pages = await api(['--paginate', '--slurp', '-X', 'GET', 'search/issues', '-f', `q=${QUERY}`, '-f', 'per_page=100']);
-  const items = pages.flatMap(page => page.items)
+  const found = await api(['-X', 'GET', 'search/issues', '-f', `q=${QUERY}`, '-f', 'sort=updated', '-f', 'per_page=100']);
+  const matching = found.items
     .map(item => ({ repo: item.repository_url.split('/repos/')[1], number: item.number }))
     .filter(item => allowed(item.repo, allow));
-  const errors = pages.some(page => page.incomplete_results) ? ['GitHub returned an incomplete search result'] : [];
+  const items = matching.slice(0, MAX_CHECKED);
+  const errors = found.incomplete_results ? ['GitHub returned an incomplete search result'] : [];
+  if (found.total_count > found.items.length || matching.length > items.length) errors.push('too many open review requests to check them all');
   const requests = [];
   if (!items.length) return { requests, errors };
   const me = (await api(['user'])).login;
