@@ -28,10 +28,10 @@ class Harness(unittest.TestCase):
     del _name
 
     def ranked(self, label, expected, age_after=600, priority="normal", kind="build", fast=False, basis="work",
-               promote_after=None):
+               promote_after=None, workers=None):
         self.state.mkdir(exist_ok=True)
         args = SimpleNamespace(priority=priority, kind=kind, label=label, fast=fast, expected=expected,
-                               basis=basis, age_after=age_after, promote_after=promote_after)
+                               basis=basis, age_after=age_after, promote_after=promote_after, workers=workers)
         ready, fd = pi_phase.register_waiter(self.state, args, label)
         self.assertTrue(ready)
         self.addCleanup(os.close, fd)

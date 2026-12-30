@@ -72,7 +72,7 @@ class FormatterDriftTests(unittest.TestCase):
                 pi_phase.save(state / "heavy-0.json", dict(token="t", kind="test", label="l", cwd=CWD, **data))
                 out = io.StringIO()
                 with patch.object(pi_phase, "process_snapshot", return_value=snapshot), \
-                        patch.object(pi_phase, "live_groups", return_value=set(live)), \
+                        patch.object(pi_phase, "live_groups", return_value=dict.fromkeys(live)), \
                         patch.object(pi_phase, "worktree_status"), redirect_stdout(out):
                     self.assertEqual(pi_phase.status(state, Path(tmp) / "config.json"), 0)
             finally:
@@ -87,14 +87,69 @@ class FormatterDriftTests(unittest.TestCase):
         self.assertEqual(phases[0]["cwd"], CWD)
         return phases[0]
 
+    def test_active_only_prints_the_phases_without_the_slow_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            for running in (False, True):
+                fd = pi_phase.lock_file(state / "integration-0.lock") if running else None
+                if running:
+                    pi_phase.save(state / "integration-0.json", dict(token="t", kind="integration", label="l", cwd=CWD,
+                                                                     pid=os.getpid(), pgid=os.getpid()))
+                try:
+                    out = io.StringIO()
+                    with patch.object(pi_phase, "worktree_status", side_effect=AssertionError("slow scan")), \
+                            redirect_stdout(out):
+                        code = pi_phase.main(["status", "--active"], state=state, configuration=Path(tmp) / "config.json")
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                self.assertEqual(code, 0)
+                self.assertEqual([p["kind"] for p in phase_status.active_phases(out.getvalue())],
+                                 ["integration"] if running else [])
+
     def test_running(self):
         me = os.getpid()
         text = self.render(dict(pid=me, pgid=me), True, {me: (1, me, "S")})
         self.assertEqual(self.parsed(text)["state"], "running")
 
+    def test_line_breaks_in_a_label_or_path_do_not_hide_the_phase_or_name_another_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            held = []
+            for name, kind, label, cwd in (("heavy-0", "build", "plain", CWD),
+                                           ("heavy-1", "test", "path", "/work/a\nb"), ("heavy-2", "test", "end", "/work/a\n"),
+                                           ("integration-0", "integration", "two\nlines\r\u2028end", CWD)):
+                held.append(pi_phase.lock_file(state / f"{name}.lock"))
+                pi_phase.save(state / f"{name}.json", dict(token=name, kind=kind, label=label, cwd=cwd,
+                                                           pid=os.getpid(), pgid=os.getpid()))
+            out = io.StringIO()
+            try:
+                with redirect_stdout(out):
+                    pi_phase.main(["status", "--active"], state=state, configuration=Path(tmp) / "config.json")
+            finally:
+                for fd in held:
+                    os.close(fd)
+            # bin_sweep refuses to run on a path that is not absolute.
+            self.assertEqual([(p["kind"], p["cwd"]) for p in phase_status.active_phases(out.getvalue())],
+                             [("build", CWD), ("test", "?"), ("test", "?"), ("integration", CWD)])
+
     def test_orphan_group(self):
         text = self.render(dict(pid=42, pgid=4242), False, {42: (1, 4242, "S")}, live={4242})
         self.assertEqual(self.parsed(text)["state"], "orphan-group")
+
+    def test_nested_phases_are_shown_by_kind_until_they_end(self):
+        me = os.getpid()
+        data = dict(pid=me, pgid=me, nestedGroups=[50, 51], nestedKinds={"50": "integration", "51": "build"})
+        self.assertEqual(self.parsed(self.render(data, True, {me: (1, me, "S")}))["nested"], ["build", "integration"])
+        # Recorded by an older pi-phase: something is nested, but not what.
+        data.pop("nestedKinds")
+        self.assertEqual(self.parsed(self.render(data, True, {me: (1, me, "S")}))["nested"], ["unknown"])
+        # The outer phase is gone; only the nested build still runs.
+        data["nestedKinds"] = {"50": "integration", "51": "build"}
+        phase = self.parsed(self.render(data, False, {51: (1, 51, "S")}, live={51}))
+        self.assertEqual((phase["orphan"], phase["nested"]), (True, ["build"]))
 
     def test_draining(self):
         text = self.render(dict(pid=42, pgid=42), True, {43: (1, 42, "S")})

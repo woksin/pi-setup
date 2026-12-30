@@ -187,14 +187,17 @@ class WorktreeLockTests(Harness):
         dead = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
         dead.wait(timeout=3)
         month_ago = time.time() - 30 * 86400
-        # (case, holder pid, nested pgid, recovered, acquired): a live pid that started after the lease was acquired is a reused pid.
-        cases = (("dead", dead.pid, dead.pid, True, None),
-                 ("holder-alive", os.getpid(), dead.pid, False, None),
-                 ("holder-alive-since-acquired", os.getpid(), dead.pid, False, time.time() + 60),
-                 ("pid-reused", os.getpid(), dead.pid, True, month_ago),
-                 ("group-alive", dead.pid, os.getpgrp(), False, None))
+        # (case, holder pid, nested pgid, recovered, acquired, group started): a live pid or group leader that
+        # started after it was recorded has a reused id.
+        cases = (("dead", dead.pid, dead.pid, True, None, None),
+                 ("holder-alive", os.getpid(), dead.pid, False, None, None),
+                 ("holder-alive-since-acquired", os.getpid(), dead.pid, False, time.time() + 60, None),
+                 ("pid-reused", os.getpid(), dead.pid, True, month_ago, None),
+                 ("group-alive", dead.pid, os.getpgrp(), False, None, None),
+                 ("group-alive-since-recorded", dead.pid, os.getpgrp(), False, month_ago, time.time()),
+                 ("group-reused", dead.pid, os.getpgrp(), True, month_ago, month_ago))
         for action in ("status", "claim"):
-            for case, pid, pgid, recovered, acquired in cases:
+            for case, pid, pgid, recovered, acquired, started in cases:
                 with self.subTest(action=action, case=case):
                     root = os.path.realpath(self.root / f"{action}-{case}")
                     path, info, key = pi_phase.worktree_paths(self.state, root)
@@ -203,7 +206,7 @@ class WorktreeLockTests(Harness):
                                              **({} if acquired is None else {"acquired": acquired})))
                     guard = path.with_suffix(".groups") / "nested.json"
                     guard.parent.mkdir()
-                    pi_phase.save(guard, dict(token="old", pgid=pgid))
+                    pi_phase.save(guard, dict(token="old", pgid=pgid, **({} if started is None else {"started": started})))
                     if action == "status":
                         code, output = self.done(self.start_in(self.repo, "status"))
                         self.assertEqual(code, 0, output)
@@ -384,6 +387,32 @@ while not (root/'escaped.started').exists(): time.sleep(.01)
         pi_phase.save(directory / "nested.json", dict(pgid=2147483647))
         with patch.object(pi_phase, "group_alive", side_effect=lambda info: None if info else False):
             self.assertTrue(pi_phase.worktree_groups_alive(path, {}))
+
+    def test_status_probes_only_worktrees_with_a_record_or_groups(self):
+        gone, _, _ = pi_phase.worktree_paths(self.state, "/gone/reaped")
+        os.close(pi_phase.lock_file(gone))
+        gone.with_suffix(".groups").mkdir()  # left behind by versions that kept the empty folder
+        path, _ = self.hold()
+        with patch.object(pi_phase, "note") as note:
+            pi_phase.worktree_status(self.state)
+            self.assertFalse(gone.with_suffix(".groups").exists())
+            self.assertTrue(gone.exists())  # the inode stays, so claimants never split the lock
+            with patch.object(pi_phase, "readonly_busy", wraps=pi_phase.readonly_busy) as probe:
+                pi_phase.worktree_status(self.state)
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [path])
+        lines = [call.args[0] for call in note.call_args_list]
+        self.assertEqual(len([line for line in lines if "holder=external" in line]), 2)
+
+    def test_status_keeps_a_live_group_without_a_record(self):
+        path, _, _ = pi_phase.worktree_paths(self.state, "/gone/live")
+        os.close(pi_phase.lock_file(path))
+        group = path.with_suffix(".groups") / "nested.json"
+        group.parent.mkdir()
+        pi_phase.save(group, dict(token="t", pgid=os.getpgrp()))
+        with patch.object(pi_phase, "note") as note:
+            pi_phase.worktree_status(self.state)
+        self.assertTrue(group.exists())
+        self.assertIn("orphan-group", note.call_args.args[0])
 
     def test_status_preserves_phase_status_parser(self):
         a = self.phase("A")

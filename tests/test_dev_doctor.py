@@ -151,6 +151,8 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(state('pi-phase: test a pid=1 cwd=/x elapsed=1s running'), ['test'])
         self.assertEqual(state('pi-phase: unknown orphan pid=? cwd=? elapsed=2s orphan-group policy=queued source=default'), ['unknown'])
         self.assertEqual(state('pi-phase: no active phases\nfast=0/2 queued=0'), [])
+        self.assertEqual(state('pi-phase: test a pid=1 cwd=/x elapsed=1s running policy=queued source=default nested=integration'),
+                         ['test', 'integration'])
         self.assertIsNone(state('pi-phase: test a pid=1 cwd=/x elapsed=1s running surprise=1'))
         self.assertIsNone(state('garbage'))
         self.assertIsNone(doctor.phase_state(Runner()))

@@ -29,7 +29,7 @@ class CachedPressure(pi_phase.HostPressure):
 pi_phase.HostPressure = CachedPressure
 orphans = root / 'groups'
 if orphans.exists():
-    pi_phase.live_groups = lambda timeout: set(map(int, orphans.read_text().split()))
+    pi_phase.live_groups = lambda timeout: dict.fromkeys(map(int, orphans.read_text().split()))
 pi_phase.read_host_memory = lambda deadline: (float((root / 'free').read_text()), 5000)
 pi_phase.os.getloadavg = lambda: (float((root / 'load').read_text()), 0, 0)
 sys.exit(pi_phase.main(sys.argv[4:], state=sys.argv[2], configuration=sys.argv[3]))

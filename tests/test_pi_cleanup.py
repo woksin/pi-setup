@@ -70,6 +70,9 @@ class BinSweepScenarios(CleanupConfigTests):
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True, capture_output=True, env=self.genv)
         self.lsof = ''
         self.phase = 'pi-phase: no active phases\n'
+        self.mounts = []  # bind-mount sources of the only container
+        self.docker_ps = 0, 'container\n', ''
+        self.docker_inspect = None  # a full answer, instead of the one built from self.mounts
         self.free = patch.object(cleanup.shutil, 'disk_usage')
         self.usage = self.free.start()
         self.usage.return_value.free = 30 * 1024 ** 3
@@ -172,7 +175,8 @@ class BinSweepScenarios(CleanupConfigTests):
         answers = iter(ready)
         ctx.ready = lambda: next(answers, False)
         checkouts = [type('C', (), {'path': str(r), 'exists': True})() for r in roots]
-        return cleanup.scheduled_bins(ctx, checkouts, self.probe)
+        with patch.object(cleanup, 'run', side_effect=self.run_command):
+            return cleanup.scheduled_bins(ctx, checkouts, self.probe)
 
     def test_deadline_mid_root_keeps_the_partial_cleared_row(self):
         other = self.second_bin(self.root)
@@ -361,12 +365,128 @@ class BinSweepScenarios(CleanupConfigTests):
     def test_cli_dispatch_and_scheduled_selection(self):
         self.assertIn('bins', cleanup.parse_args(['--scheduled']).steps)
         with patch.object(cleanup, 'discover', return_value=[cleanup.Checkout(str(self.root), 'linked', None, None)]), \
-             patch.object(cleanup, 'run', side_effect=lambda cmd, **kw: (0, self.probe(cmd, **kw), '')), \
+             patch.object(cleanup, 'run', side_effect=self.run_command), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cleanup.main(['--only', 'bins', '--roots', str(self.home / 'repos'), '--json']), 0)
         report = json.loads(output.getvalue())
         self.assertEqual(report['steps']['bins']['rows'][0]['action'], 'planned')
         self.assertTrue(self.output.exists())
+
+    def run_command(self, cmd, **kwargs):
+        if cmd[0] != 'docker':
+            return 0, self.probe(cmd, **kwargs), ''
+        if cmd[1] == 'ps':
+            return self.docker_ps
+        self.assertEqual(cmd[1], 'inspect')
+        return self.docker_inspect or (0, json.dumps([{'Type': 'bind', 'Source': m} for m in self.mounts]) + '\n', '')
+
+    def scheduled_bins_only_report(self, checkouts):
+        """Free space between the two thresholds reduces the scheduled run to the bin sweep."""
+        self.usage.return_value.free = 45 * 1024 ** 3
+        logs = self.home / 'logs'
+        paths = patch.multiple(cleanup, LOG_DIR=str(logs), LOG_FILE=str(logs / 'pi-cleanup.log'),
+                               LOCK_FILE=str(logs / 'lock'), DISCOVERY_CACHE=str(logs / 'discovery.json'),
+                               STATE_DIR=str(self.home / 'state'))
+        with paths, patch.object(cleanup, 'discover', return_value=checkouts), \
+             patch.object(cleanup, 'run', side_effect=self.run_command), \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cleanup.main(['--scheduled', '--if-free-below', '40', '--json',
+                                           '--roots', str(self.home / 'repos')]), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['steps_selected'], ['bins'])
+        return report, (logs / 'pi-cleanup.log').read_text()
+
+    def test_scheduled_bins_only_run_sweeps_discovered_checkouts(self):
+        report, log = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        self.assertEqual([row['action'] for row in report['steps']['bins']['rows']], ['cleared'])
+        self.assertIn(f'bins: {self.root.resolve()}: cleared', log)
+        self.assertNotIn('docker is not running', log)
+        self.assertNotIn('no checkouts found', log)
+        self.assertFalse(self.output.exists())
+        self.assertTrue(self.obj.exists())
+        self.assertEqual(report['discovered']['total'], 1)
+
+    def test_scheduled_bins_only_run_keeps_checkout_in_use(self):
+        self.lsof = None  # The open-file probe failed, so the checkout may be in use.
+        report, _ = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        self.assertEqual([row['action'] for row in report['steps']['bins']['rows']], ['skipped'])
+        self.assertTrue(self.output.exists())
+
+    def test_scheduled_bins_only_run_keeps_container_mounts(self):
+        for mount in (self.output, self.bin, self.root, '/'):
+            with self.subTest(mount=mount):
+                self.mounts = [str(mount)]
+                self.assert_bins_kept('container bind mount')
+
+    def assert_bins_kept(self, reason):
+        report, _ = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        row = report['steps']['bins']['rows'][0]
+        self.assertEqual((row['action'], row['bytes_freed']), ('skipped', 0))
+        self.assertIn(reason, row['reason'])
+        self.assertTrue(self.output.exists())
+
+    def test_scheduled_bins_only_run_keeps_everything_when_mounts_are_unknown(self):
+        for answer in ((124, '', 'timeout'), (1, '', 'permission denied while trying to connect to the docker API')):
+            with self.subTest(ps=answer), patch.object(self, 'docker_ps', answer):
+                self.assert_bins_kept('container mounts unknown')
+        for answer in ((1, '[]\n', 'No such object'), (0, '', ''), (0, '<no value>\n', ''), (0, '[]\n[]\n', ''),
+                       (0, '[{"Type": "bind"}]\n', ''), (0, '{"a": 1}\n', '')):
+            with self.subTest(inspect=answer), patch.object(self, 'docker_inspect', answer):
+                self.assert_bins_kept('container mounts unknown')
+
+    def test_scheduled_bins_only_run_sweeps_without_docker_or_mounts(self):
+        cannot_connect = 'failed to connect to the docker API at unix:///x.sock: dial unix /x.sock: connect: no such file or directory'
+        for ps in ((127, '', 'docker: not found'), (1, '', 'Cannot connect to the Docker daemon at unix:///x.sock.'),
+                   (1, '', cannot_connect), (0, '', '')):
+            with self.subTest(ps=ps), patch.object(self, 'docker_ps', ps):
+                self.bin.mkdir(exist_ok=True)
+                self.output.write_bytes(b'package copy')
+                os.utime(self.output, (time.time() - 7200,) * 2)
+                self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+                self.assertFalse(self.output.exists())
+
+    def test_a_build_that_starts_while_docker_answers_keeps_its_output(self):
+        def mounts():
+            self.lsof = f'p1\ncdotnet\nn{self.output}\n'
+            return cleanup.PathSet([])
+        row = cleanup.BIN_SWEEP['sweep']([self.root], self.probe, True, mounts=mounts)[0]
+        self.assertEqual(row['action'], 'skipped')
+        self.assertIn('before apply', row['reason'])
+        self.assertTrue(self.output.exists())
+
+    def test_scheduled_bins_only_run_sweeps_beside_unrelated_container_mounts(self):
+        self.mounts = [str(self.home / 'elsewhere')]
+        report, _ = self.scheduled_bins_only_report([cleanup.Checkout(str(self.root), 'linked', None, None)])
+        self.assertEqual(report['steps']['bins']['rows'][0]['action'], 'cleared')
+        self.assertFalse(self.output.exists())
+
+    def test_nested_checkout_is_left_to_its_own_sweep(self):
+        nested = self.root / 'nested'
+        subprocess.run(['git', 'init', '-q', str(nested)], check=True, capture_output=True, env=self.genv)
+        tracked = self.second_bin(nested)
+        subprocess.run(['git', '-C', str(nested), 'add', '-f', '.'], check=True, capture_output=True, env=self.genv)
+        self.assertEqual(self.sweep()['action'], 'cleared')
+        self.assertFalse(self.output.exists())
+        self.assertTrue((tracked / 'out.dll').exists())
+
+    def test_bin_that_holds_a_checkout_is_kept(self):
+        other = self.second_bin(self.root)
+        (other / 'nested').mkdir()
+        for make in (lambda git: git.mkdir(), lambda git: git.write_text('gitdir: elsewhere')):
+            git = other / 'nested/.git'
+            make(git)
+            os.utime(git, (time.time() - 7200,) * 2)
+            with self.subTest(directory=git.is_dir()):
+                self.sweep()
+                self.assertTrue((other / 'out.dll').exists())
+                self.assertFalse(self.output.exists())
+                self.assertIn('checkout inside', self.sweep()['reason'])
+            git.rmdir() if git.is_dir() else git.unlink()
+
+    def test_scheduled_run_logs_when_no_checkout_was_examined(self):
+        report, log = self.scheduled_bins_only_report([])
+        self.assertEqual(report['steps']['bins']['rows'], [])
+        self.assertIn('no checkouts found, nothing examined by: bins', log)
 
     def test_doctor_sample_estimate_is_suggest_only(self):
         from test_dev_doctor import doctor
@@ -624,6 +744,103 @@ class WorktreeRemovalSafetyTests(RepoFixture):
         self.assertEqual(rows['wt']['action'], 'failed')
         self.assertIn('archive aborted', rows['wt']['result'])
         self.assertEqual((self.wt / '.ai-work/plan.md').read_text(), 'keep me\n')
+
+
+class SnapshotFailureTests(RepoFixture):
+    """A failed lsof stops only the scheduled step that needed it, and never frees anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.output = self.main / 'bin/app.dll'
+        self.output.parent.mkdir()
+        self.output.write_bytes(b'output')
+        self.swept = []
+
+    def scheduled(self, snapshots, steps='build,bins'):
+        """Run the scheduled path; `snapshots` holds one outcome per lsof snapshot, the last one repeats."""
+        outcomes = iter(snapshots)
+        last = [None]
+
+        def snapshot():
+            last[0] = next(outcomes, last[0])
+            if last[0] == 'timeout':
+                raise cleanup.SnapshotError('lsof failed (rc=124): timeout')
+            return cleanup.PathSet([])
+
+        def sweep(ctx, checkouts, probe):
+            self.swept += [c.path for c in checkouts]
+            return []
+        args = cleanup.parse_args(['--scheduled', '--json', '--roots', str(self.repos), '--idle-days', '0',
+                                   '--worktree-min-idle-days', '0'])
+        args.steps = steps.split(',')
+        logs = self.tmp / 'logs'
+        with patch.multiple(cleanup, LOG_DIR=str(logs), LOG_FILE=str(logs / 'pi-cleanup.log'),
+                            LOCK_FILE=str(logs / 'lock'), DISCOVERY_CACHE=str(logs / 'discovery.json'),
+                            STATE_DIR=str(self.tmp / 'state')), \
+                patch.dict(os.environ, PI_RETAIN_DIR=str(self.tmp / 'retain')), \
+                patch.object(cleanup, 'parse_args', return_value=args), \
+                patch.object(cleanup, 'docker_running', return_value=False), \
+                patch.object(cleanup, 'take_snapshot', side_effect=snapshot) as self.snapshots, \
+                patch.object(cleanup, 'scheduled_bins', side_effect=sweep), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cleanup.main([])
+        return code, json.loads(out.getvalue()), (logs / 'pi-cleanup.log').read_text()
+
+    def test_timeout_before_delete_stops_the_step_and_later_steps_still_run(self):
+        code, report, log = self.scheduled(['ok', 'timeout'])
+        self.assertEqual(sorted(self.swept), [str(self.main), str(self.wt)])
+        self.assertTrue(self.output.exists())
+        self.assertEqual(code, 1)
+        self.assertIn('ERROR: step build stopped, cannot determine what is in use: lsof failed (rc=124): timeout', log)
+
+    def test_timeout_keeps_worktree_and_next_step_takes_its_own_snapshot(self):
+        code, report, log = self.scheduled(['ok', 'timeout', 'ok'], 'worktrees,build,bins')
+        self.assertTrue(self.wt.is_dir())
+        self.assertFalse(self.output.exists())  # build passed its own check
+        self.assertEqual(self.snapshots.call_count, 4)  # first, worktrees (failed), build start, before delete
+        self.assertEqual(code, 1)
+        self.assertIn('step worktrees stopped', log)
+        self.assertNotIn('step build stopped', log)
+
+    def test_timeout_of_first_snapshot_deletes_nothing_that_needs_it(self):
+        code, report, log = self.scheduled(['timeout'], 'worktrees,build,bins')
+        self.assertTrue(self.wt.is_dir())
+        self.assertTrue(self.output.exists())
+        self.assertEqual(len(self.swept), 2)
+        self.assertEqual(code, 1)
+        self.assertIn('first process snapshot failed', log)
+        self.assertIn('step worktrees stopped', log)
+        self.assertIn('step build stopped', log)
+
+    def test_timeout_in_caches_keeps_the_partial_report(self):
+        def plan(ctx, checkouts, consume, items):
+            items.append({'name': 'yarn cache', 'action': 'run', 'result': 'ok'})
+            items.append({'name': 'pi session gzip', 'action': 'run', 'files': [], 'size': 0})
+            cleanup.take_snapshot()
+        with patch.object(cleanup, 'plan_caches', side_effect=plan):
+            code, report, log = self.scheduled(['ok', 'timeout'], 'caches,bins')
+        self.assertEqual([it['action'] for it in report['steps']['caches']['items']], ['run', 'skip'])
+        self.assertIn('caches/pi session gzip: skipped (process snapshot unavailable)', log)
+        self.assertEqual(len(self.swept), 2)
+        self.assertEqual(code, 1)
+        self.assertIn('step caches stopped', log)
+
+    def test_build_takes_no_snapshot_when_there_is_nothing_to_delete(self):
+        self.output.unlink()
+        self.output.parent.rmdir()
+        code, _, _ = self.scheduled(['ok', 'timeout'], 'build')
+        self.assertEqual((code, self.snapshots.call_count), (0, 1))
+
+    def test_unscheduled_apply_still_refuses_to_continue(self):
+        with patch.multiple(cleanup, LOG_DIR=str(self.tmp / 'logs'), LOCK_FILE=str(self.tmp / 'logs/lock'),
+                            DISCOVERY_CACHE=str(self.tmp / 'logs/discovery.json'), STATE_DIR=str(self.tmp / 'state')), \
+                patch.object(cleanup, 'docker_running', return_value=False), \
+                patch.object(cleanup, 'take_snapshot', side_effect=cleanup.SnapshotError('timeout')), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cleanup.main(['--apply', '--only', 'build', '--idle-days', '0', '--json',
+                                           '--roots', str(self.repos)]), 1)
+        self.assertIn('refusing to continue', json.loads(out.getvalue())['errors'][0])
+        self.assertTrue(self.output.exists())
 
 
 class InheritedGitEnvironmentTests(WorktreeRemovalSafetyTests):

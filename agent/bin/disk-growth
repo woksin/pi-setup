@@ -11,6 +11,7 @@ Inbox fallback: PI_ORCH_MESSAGES_DIR, orchMessagesDir, then PI_ORCH_REPO_ROOT
 or orchRepoRoot plus .ai-work/messages. --dry-run writes nothing.
 """
 import argparse
+import calendar
 import fcntl
 import json
 import math
@@ -237,19 +238,45 @@ def readonly_busy(path):
 
 
 def live_groups():
+    """{pgid: lstart of its live leader, or None}, as pi_phase.live_groups. In UTC: local time repeats an hour."""
     try:
-        listing = subprocess.run(['ps', '-A', '-o', 'pid=,pgid=,stat='],
-                                 capture_output=True, text=True, timeout=2, check=True).stdout
-        return {int(parts[1]) for line in listing.splitlines()
-                if len(parts := line.split()) >= 3 and not parts[2].startswith('Z')}
+        listing = subprocess.run(['ps', '-A', '-o', 'pid=,pgid=,stat=,lstart='],
+                                 capture_output=True, text=True, timeout=2, check=True,
+                                 env=dict(os.environ, LC_ALL='C', TZ='UTC0')).stdout
+        live = {}
+        for line in listing.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) < 3 or parts[2].startswith('Z'):
+                continue
+            pid, pgid = int(parts[0]), int(parts[1])
+            live.setdefault(pgid, None)
+            if pid == pgid and len(parts) == 4:
+                live[pgid] = parts[3]
+        return live
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
+def lstart_after(lstart, moment):
+    """True only when the leader is proven to have started after the lease recorded its group (a reused id)."""
+    if not lstart or type(moment) not in (int, float) or (type(moment) is float and not math.isfinite(moment)):
+        return False
+    try:
+        return calendar.timegm(time.strptime(' '.join(lstart.split()), '%a %b %d %H:%M:%S %Y')) > moment + 2
+    except (ValueError, OverflowError):
+        return False
+
+
 def lease_groups(data):
-    nested = data.get('nestedGroups')
-    return {pgid for pgid in [data.get('pgid'), *(nested if isinstance(nested, list) else [])]
-            if type(pgid) is int and pgid > 1}
+    """{pgid: when the lease recorded that group, or None if unknown}, as pi_phase.lease_groups."""
+    nested, starts = data.get('nestedGroups'), data.get('nestedStarted')
+    starts = starts if isinstance(starts, dict) else {}
+    groups = {}
+    for pgid, moment in [(data.get('pgid'), data.get('started')),
+                         *((pgid, starts.get(str(pgid))) for pgid in (nested if isinstance(nested, list) else []))]:
+        if type(pgid) is int and pgid > 1:
+            groups[pgid] = None if pgid in groups else moment
+    return groups
 
 
 def pid_alive(pid):
@@ -293,7 +320,8 @@ def lease_phases(home):
             if not probed:
                 live = live_groups()
                 probed = True
-            if not (groups & live if live is not None else pid_alive(data['pid'])):
+            if not (any(pgid in live and not lstart_after(live[pgid], moment) for pgid, moment in groups.items())
+                    if live is not None else pid_alive(data['pid'])):
                 continue
         token = str(data.get('token', path.stem))
         if token not in seen:

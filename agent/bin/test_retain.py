@@ -186,7 +186,7 @@ class ScheduledDeadlineTests(unittest.TestCase):
         for name in ("first", "second"):
             (self.root / name).mkdir()
 
-        def sweep(_roots, _probe, _apply, budget):
+        def sweep(_roots, _probe, _apply, **_options):
             for path in (self.root / "first", self.root / "second"):
                 namespace["delete_candidate"](path, remove)
             return []
@@ -745,10 +745,11 @@ class NugetTrimTests(unittest.TestCase):
         self.addCleanup(p.stop)
         cleanup._nuget_dir_cache.clear()
         self.addCleanup(cleanup._nuget_dir_cache.clear)
+        cleanup.DISCOVERY_GAPS.clear()  # the discovery tests leave theirs behind
         idle = patch.object(cleanup, 'nuget_busy_reason', return_value=None)  # busy guard has its own specs
         idle.start()
         self.addCleanup(idle.stop)
-        self.ctx = cleanup.Ctx(cleanup.parse_args(['--only', 'caches']))
+        self.ctx = cleanup.Ctx(cleanup.parse_args(['--only', 'caches', '--roots', str(self.tmp)]))
         self.ctx.args.nuget_keep_versions = 3  # exercise the optional newest-N protection (default is 0)
         # ctime cannot be backdated, so move "now" 40 days ahead: every fixture's ctime is
         # then 40 days old and atime/mtime are set relative to this shifted clock.
@@ -780,6 +781,7 @@ class NugetTrimTests(unittest.TestCase):
             self.version(name, "2.0.0")
         clock, deleted = [0.0], []
         self.ctx.args.nuget_keep_versions = 1
+        self.ctx.args.scheduled = True  # only a scheduled run rotates
 
         def remove(path, _cutoff):
             deleted.append(path)

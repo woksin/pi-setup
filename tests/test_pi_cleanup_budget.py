@@ -323,7 +323,7 @@ class DryBudgetTests(unittest.TestCase):
                 patch.object(cleanup, 'LOCK_FILE', str(Path(root) / 'lock')), \
                 patch.object(cleanup, 'discover', return_value=[]), \
                 patch.object(cleanup, 'du_bytes', return_value=0), \
-                patch.dict(cleanup.BIN_SWEEP, sweep=lambda *args: []), \
+                patch.dict(cleanup.BIN_SWEEP, sweep=lambda *args, **options: []), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cleanup.main(['--apply', '--only', 'bins', '--roots', root, '--budget', '.001',
                                            '--bins-step-seconds', '0']), 0)

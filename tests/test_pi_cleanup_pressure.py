@@ -106,6 +106,10 @@ class PlanDockerPressureTests(ImageCase):
             self.assertFalse(cleanup.docker_phases_safe())
         with patch.object(cleanup, 'run', return_value=(0, 'pi-phase: no active phases\n', '')):
             self.assertTrue(cleanup.docker_phases_safe())
+        for nested, safe in (('build', True), ('build,integration', False), ('unknown', False)):
+            text = f'pi-phase: test x pid=1 cwd=/a elapsed=5s running policy=queued source=default nested={nested}\n'
+            with patch.object(cleanup, 'run', return_value=(0, text, '')):
+                self.assertEqual(cleanup.docker_phases_safe(), safe, nested)
 
 
 if __name__ == '__main__':

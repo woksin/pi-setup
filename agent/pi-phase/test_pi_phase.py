@@ -1,4 +1,5 @@
 """Synthetic bounded subprocess tests: no builds, network, Docker or CI."""
+import fcntl
 import json
 import hashlib
 import io
@@ -1986,7 +1987,7 @@ class PhaseTests(unittest.TestCase):
         orphan = self.state / "heavy-9.json"  # Includes slots outside a lowered ceiling.
         orphan.write_text(json.dumps(dict(pgid=4242, token="orphan")))
         (self.state / "heavy-9.lock").touch()
-        with patch.object(pi_phase, "live_groups", return_value={4242}):
+        with patch.object(pi_phase, "live_groups", return_value={4242: None}):
             self.assertIsNone(self.memory_claim(admission=admission))
         with patch.object(pi_phase, "live_groups", return_value=set()):
             self.assertTrue(self.memory_claim(admission=admission))
@@ -2185,7 +2186,7 @@ class PhaseTests(unittest.TestCase):
         (self.state / "integration-1.lock").touch()
         pi_phase.save(self.state / "integration-1.json", dict(pgid=4242, kind="integration"))
         candidates = pi_phase.slot_paths(self.state, "integration", 2, 1, ())
-        with patch.object(pi_phase, "live_groups", return_value={4242}):
+        with patch.object(pi_phase, "live_groups", return_value={4242: None}):
             self.assertIsNone(pi_phase.claim(self.state, candidates, time.monotonic() + 2, lambda: False,
                                             integration_ceiling=1))
         with patch.object(pi_phase, "live_groups", return_value=set()):
@@ -2525,7 +2526,7 @@ class PhaseTests(unittest.TestCase):
         (self.state / "fast-0.lock").touch()
         pi_phase.save(self.state / "fast-0.json", dict(token="orphan", pgid=4242))
         fast = self.waiter("fast", fast=True)
-        with patch.object(pi_phase, "live_groups", return_value={4242}):
+        with patch.object(pi_phase, "live_groups", return_value={4242: None}):
             self.assertIsNone(self.fast_admit(fast))
         with patch.object(pi_phase, "live_groups", return_value=set()):
             self.assertEqual(self.fast_admit(fast)[0][0].name, "fast-0.lock")
@@ -2973,7 +2974,7 @@ class PhaseTests(unittest.TestCase):
                 fd = pi_phase.lock_file(lock)
                 self.assertIsNotNone(fd)
                 self.addCleanup(os.close, fd)
-        for live in (None, {42}):
+        for live in (None, {42: None}):
             with self.subTest(live=live), patch.object(pi_phase, "live_groups", return_value=live), \
                     redirect_stderr(io.StringIO()):
                 self.assertEqual(pi_phase.status(self.state, self.config), 0)
@@ -3164,7 +3165,7 @@ class PhaseTests(unittest.TestCase):
         for remaining in (.4, 2):
             with self.subTest(remaining=remaining), \
                     patch.object(pi_phase.time, "monotonic", return_value=10), \
-                    patch.object(pi_phase, "live_groups", return_value={pgid}) as snapshot:
+                    patch.object(pi_phase, "live_groups", return_value={pgid: None}) as snapshot:
                 deadline = 10 + remaining
                 self.assertIsNone(pi_phase.claim(self.state, candidates, deadline, lambda: False))
                 snapshot.assert_called_once_with(min(.5, deadline - 10))
@@ -3173,7 +3174,7 @@ class PhaseTests(unittest.TestCase):
                  "def snapshot(timeout):\n"
                  f"    with open({str(calls)!r}, 'a') as log: log.write('x')\n"
                  "    time.sleep(min(timeout, .2))\n"
-                 f"    return {{{pgid}}}\n"
+                 f"    return {{{pgid}: None}}\n"
                  "pi_phase.live_groups = snapshot")
         job, marker = self.patched_phase(probe_patch, queue=".4")
         code, output = self.done(job)
@@ -3197,7 +3198,7 @@ class PhaseTests(unittest.TestCase):
                  "    if json.loads(slot.read_text())['token'] == 'old':\n"
                  f"        slot.write_text(json.dumps({{'pgid': {owner.pid}, 'token': 'new'}}))\n"
                  "        return set()\n"
-                 f"    return {{{owner.pid}}}\n"
+                 f"    return {{{owner.pid}: None}}\n"
                  "pi_phase.live_groups = snapshot")
         job, marker = self.patched_phase(patch, queue=".35")
         code, output = self.done(job)
@@ -3211,7 +3212,7 @@ class PhaseTests(unittest.TestCase):
                  "def snapshot(timeout):\n"
                  "    os.kill(os.getpid(), signal.SIGTERM)\n"
                  "    time.sleep(min(timeout, .1))\n"
-                 f"    return {{{pgid}}}\n"
+                 f"    return {{{pgid}: None}}\n"
                  "pi_phase.live_groups = snapshot")
         start = time.monotonic()
         job, marker = self.patched_phase(patch, queue="1")
@@ -3302,6 +3303,51 @@ class PhaseTests(unittest.TestCase):
         self.assertIn("nested-ok", output)
         self.assertEqual(len(list(self.state.glob("heavy-*.lock"))), 1)
         self.assertNotIn("worktree-lock", self.done(self.start("status"))[1])
+
+    @patch.dict(os.environ, PI_PHASE_WORKTREE_LOCK="1")
+    def test_status_names_a_nested_integration_phase_while_it_runs(self):
+        inside = "import subprocess,sys,json; subprocess.run(json.loads(sys.argv[1]), check=True)"
+        for extra in ([], ["--active"]):
+            with self.subTest(extra=extra):
+                nested = self.cli("run", "--kind", "integration", "--label", "inner", "--rerun", "--policy", "queued",
+                                  "--queue-timeout", "2", "--timeout", "10", "--",
+                                  sys.executable, "-c", inside, json.dumps(self.cli("status", *extra)))
+                after = self.cli("status", *extra)
+                script = inside + "; subprocess.run(json.loads(sys.argv[2]), check=True)"
+                code, output = self.done(self.run_phase(
+                    timeout="20", command=[sys.executable, "-c", script, json.dumps(nested), json.dumps(after)]))
+                self.assertEqual(code, 0, output)
+                lines = [line for line in output.splitlines() if " elapsed=" in line and " policy=" in line]
+                self.assertEqual([line.endswith(" nested=integration") for line in lines], [True, False], output)
+
+    def test_an_integration_phase_waits_until_image_cleanup_is_done_with_one_image(self):
+        marker = self.root / "started"
+        command = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+        self.state.mkdir(exist_ok=True)
+        with open(self.state / pi_phase.IMAGE_GUARD, "w") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            self.assertEqual(self.done(self.run_phase(command=command))[0], 0)  # Other kinds do not wait.
+            marker.unlink()
+            phase = self.run_phase(kind="integration", timeout="10", command=command)
+            # Cleanup must see the phase before it can take the guard for the next image.
+            self.wait_for(lambda: "pi-phase: integration " in self.done(self.start("status", "--active"))[1], 10)
+            time.sleep(.5)
+            self.assertFalse(marker.exists())
+            fcntl.flock(guard, fcntl.LOCK_UN)
+            code, output = self.done(phase, 12)
+        self.assertEqual(code, 0, output)
+        self.assertIn("waiting for image cleanup", output)
+        self.assertTrue(marker.exists())
+
+    def test_a_held_or_unusable_image_guard_never_stops_a_phase(self):
+        self.state.mkdir(exist_ok=True)
+        with open(self.state / pi_phase.IMAGE_GUARD, "w") as guard, redirect_stdout(io.StringIO()) as notes:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            pi_phase.wait_for_image_removal(self.state, [0], limit=.1)
+            pi_phase.wait_for_image_removal(self.state, [signal.SIGTERM])  # A cancelled phase does not wait.
+            pi_phase.wait_for_image_removal(self.root / "missing", [0])
+        self.assertIn("starting anyway", notes.getvalue())
+        self.assertIn("starting without it", notes.getvalue())
 
     @patch.dict(os.environ, PI_PHASE_WORKTREE_LOCK="1")
     def test_unrelated_process_cannot_forge_nested_holder(self):

@@ -22,10 +22,13 @@ Usage: pi-cleanup [--apply] [--only STEPS] [--idle-days N] [--worktree-min-idle-
                      Effective worktree idle threshold = max(--idle-days, this value)
   --nuget-age-days N (alias --nuget-unused-days) remote-sourced NuGet global-packages versions
                      whose newest file mtime is older than N days are removed by the
-                     caches step (default 7; atime is ignored, it is unreliable on APFS); runs
-                     even while dotnet runs. The folder is $NUGET_PACKAGES, else `dotnet nuget
-                     locals global-packages`, else NuGet.Config, else ~/.nuget/packages.
-                     Versions with open files and local-feed versions are always kept
+                     caches step (default 7; atime is ignored, it is unreliable on APFS); waits
+                     while dotnet/MSBuild/VBCSCompiler or a pi-phase phase runs. The folder is
+                     $NUGET_PACKAGES, else `dotnet nuget locals global-packages`, else
+                     NuGet.Config, else ~/.nuget/packages.
+                     Versions with open files, local-feed versions and versions listed in
+                     the obj/project.assets.json of an existing checkout or worktree are
+                     always kept (checked when applying, so a dry run may list them)
   --nuget-unused-days-low N  the threshold while free space is below --if-free-below (default 1)
   --nuget-keep-versions N  the newest N versions of every package id are never removed
                      (default 0: unused versions are removed whatever their rank)
@@ -93,7 +96,10 @@ Steps
              https://api.nuget.org/ or https://pkgs.dev.azure.com/dnceng/ and that are
              unused for --nuget-age-days and not among the newest --nuget-keep-versions (default 0)
              (never local/file feeds; http-cache/temp clearing is skipped while a
-             dotnet/MSBuild/VBCSCompiler process runs); `yarn cache clean` and
+             dotnet/MSBuild/VBCSCompiler process runs; the packages trim re-checks that and
+             pi-phase while deleting and stops when busy, never deletes a package an
+             existing checkout's obj/project.assets.json lists, and is skipped when
+             that list cannot be fully built); `yarn cache clean` and
              `npm cache clean --force`; gzip in place of old, unopened pi session
              .jsonl files (never deleted); `git worktree prune` in every discovered
              repo (only drops admin entries whose directory is gone).
@@ -349,10 +355,10 @@ class PathSet:
         if self.first_inside(path):
             return True
         p = path.lower().rstrip("/")
-        while p and p != "/":
+        while p:
             if p in self._set:
                 return True
-            p = os.path.dirname(p)
+            p = os.path.dirname(p) if p != "/" else ""
         return False
 
     def iter_inside(self, path: str):
@@ -539,20 +545,27 @@ def discover_paths(roots, notes):
         if rc == 124:
             notes.append(f"discovery timed out under {root}; results incomplete")
             paths.update(cache.get(root, []))
+        if rc != 0:
+            DISCOVERY_GAPS.append(f"find under {root} {'timed out' if rc == 124 else f'failed (rc={rc})'}")
         cache[root] = sorted(paths)
         found.update(paths)
     write_discovery_cache(cache, notes)
     return found
 
 
+DISCOVERY_GAPS = []  # why the last discover() may have missed a checkout; empty = complete
+
+
 def discover(roots, notes):
     """Find git checkouts under roots (find -maxdepth 5, heavy output dirs pruned) plus
     every linked worktree of each discovered repo (which can live anywhere)."""
+    DISCOVERY_GAPS.clear()
     found = discover_paths(roots, notes)
     repos: dict = {}
     for d in sorted(found):
         gd = resolve_gitdir(d)
         if not gd:
+            DISCOVERY_GAPS.append(f"unreadable .git in {d}")
             continue
         repos.setdefault(common_dir(gd), []).append((d, gd))
 
@@ -568,6 +581,8 @@ def discover(roots, notes):
         for common, dirs, rc, out, err in ex.map(list_repo, list(repos.items())):
             if rc != 0:
                 notes.append(f"git worktree list failed for {dirs[0][0]}: {err.strip()[:100]}")
+                if os.path.isdir(common):  # an orphaned .git pointer has no other worktrees to miss
+                    DISCOVERY_GAPS.append(f"git worktree list failed for {dirs[0][0]}")
                 for d, gd in dirs:
                     linked = os.path.exists(os.path.join(gd, "commondir"))
                     checkouts.setdefault(d, Checkout(d, "linked" if linked else "main", gd, None))
@@ -703,6 +718,8 @@ class Ctx:
         self.checkouts = []  # discovered checkouts; empty = unknown, which switches the dev-image rule off
         self.deadline = None
         self.tmp_sweep = None
+        self.nuget_referenced = set()  # id/version that an existing checkout's assets file lists
+        self.nuget_checked = None  # monotonic time of the trim's last idle answer
         self.fetched = {}  # parent repo -> (rc, error) of this run's one fetch
 
     def items(self, items):
@@ -748,14 +765,39 @@ def docker_running(notes=None) -> bool:
     return rc == 0 and bool(out.strip())
 
 
-def docker_mounts_all():
-    """Bind-mount sources of ALL containers (running or stopped, stopped ones can restart)."""
-    rc, ids, _ = run(["docker", "ps", "-a", "-q"], timeout=30)
+DOCKER_STOPPED = re.compile(r"cannot connect to the docker daemon|connect: (no such file or directory|connection refused)", re.I)
+
+
+def container_mount_sources():
+    """Mount sources of ALL containers (running or stopped, stopped ones can restart), None when unknown."""
+    rc, ids, err = run(["docker", "ps", "-a", "-q"], timeout=30)
     ids = ids.split()
-    if rc != 0 or not ids:
+    if rc != 0:
+        # only a missing or stopped Docker proves that nothing is mounted; a refused or failed request does not
+        return [] if rc == 127 or DOCKER_STOPPED.search(err) else None
+    if not ids:
         return []
-    rc, out, _ = run(["docker", "inspect", "-f", "{{range .Mounts}}{{.Source}}\n{{end}}", *ids], timeout=60)
-    return [x for x in out.splitlines() if x.startswith("/")] if rc == 0 else []
+    rc, out, _ = run(["docker", "inspect", "-f", "{{json .Mounts}}", *ids], timeout=60)
+    try:
+        containers = [json.loads(line) or [] for line in out.splitlines() if line.strip()]
+        sources = [(mount["Type"], mount.get("Source") or "") for mounts in containers for mount in mounts]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    if rc != 0 or len(containers) != len(ids) or any(kind == "bind" and not source.startswith("/")
+                                                     for kind, source in sources):
+        return None
+    return [source for _, source in sources if source.startswith("/")]
+
+
+def docker_mounts_all():
+    return container_mount_sources() or []
+
+
+def bin_sweep_mounts():
+    """Container mounts the bin sweep must keep. None when they are unknown: then nothing may be deleted."""
+    sources = container_mount_sources()
+    # the sweep works on resolved paths, Docker reports the path as it was given
+    return None if sources is None else PathSet(sources + [os.path.realpath(source) for source in sources])
 
 
 # ----------------------------------------------------------------------------
@@ -826,6 +868,8 @@ def plan_build(ctx: Ctx, checkouts, queued: set):
 
 def apply_build(ctx: Ctx, rows, by_path):
     """Delete planned dirs after a fresh snapshot and a per-root ACTIVE re-check."""
+    if not any(d["action"] == "delete" for row in rows for d in row["dirs"]):
+        return
     ctx.snap = take_snapshot()
     jobs = []
     for row in rows:
@@ -1445,7 +1489,8 @@ def docker_phases_safe():
         phases = PHASE_STATUS["active_phases"](out)
     except Exception:
         return False
-    return phases is not None and all(phase["kind"] in ("build", "test", "ci") for phase in phases)
+    return phases is not None and all(
+        kind in ("build", "test", "ci") for phase in phases for kind in (phase["kind"], *phase["nested"]))
 
 
 def nuget_busy_reason():
@@ -1467,6 +1512,80 @@ def nuget_busy_reason():
     if phases:
         return "pi-phase active: " + ",".join(sorted({str(phase["kind"]) for phase in phases}))
     return None
+
+
+NUGET_RECHECK_SECONDS = 2
+NUGET_REFERENCE_SECONDS = 7 * 60  # about three times a walk of 1.6M directories
+
+
+def nuget_interrupted(ctx):
+    """nuget_busy_reason() during a trim, asked again when the last idle answer has aged."""
+    if ctx.nuget_checked is None or time.monotonic() - ctx.nuget_checked >= NUGET_RECHECK_SECONDS:
+        reason = nuget_busy_reason()
+        if reason:
+            return reason
+        ctx.nuget_checked = time.monotonic()
+    return None
+
+
+def nuget_asset_libraries(path):
+    """Lowercase id/version of every package in a project.assets.json; raises when it is not one."""
+    with open(path, encoding="utf-8-sig") as stream:
+        assets = json.load(stream)
+    found = {lib["path"].lower() for lib in assets["libraries"].values() if lib["type"] == "package"}
+    for framework in assets.get("project", {}).get("frameworks", {}).values():
+        # targeting, apphost and runtime packs: exact ranges, several joined by ";", not in libraries
+        for download in framework.get("downloadDependencies", []):
+            for version in download["version"].split(";"):
+                exact = re.fullmatch(r"\[([^,\s]+)(?:, *\1)?\]", version.strip())
+                if not exact:
+                    raise ValueError(f"unknown download version {version!r}")
+                found.add(f"{download['name']}/{exact[1]}".lower())
+    return found
+
+
+def nuget_assets_files(dp, dirs, files):
+    """The obj/[<project>/]project.assets.json files that one os.walk() entry accounts for."""
+    name = "project.assets.json"
+    if name in files and "obj" in (os.path.basename(dp), os.path.basename(os.path.dirname(dp))):
+        yield os.path.join(dp, name)
+    linked = os.path.join(dp, "obj")  # os.walk does not descend into a symlinked obj
+    if "obj" in dirs and os.path.islink(linked) and os.path.exists(os.path.join(linked, name)):
+        yield os.path.join(linked, name)
+
+
+def nuget_referenced(ctx: Ctx):
+    """(packages referenced by any discovered checkout or linked worktree, None), or (None, why that
+    is not fully known). Bounded by NUGET_REFERENCE_SECONDS and the step deadline."""
+    gaps = DISCOVERY_GAPS + [f"root not available: {root}" for root in ctx.args.roots or DEFAULT_ROOTS
+                             if not os.path.isdir(os.path.expanduser(root))]
+    if gaps:
+        return None, "checkout discovery incomplete: " + gaps[0]
+    end = time.monotonic() + NUGET_REFERENCE_SECONDS
+    if ctx.deadline:
+        end = min(end, ctx.deadline.end)
+    roots = sorted({c.path for c in ctx.checkouts if os.path.isdir(c.path)})
+    nested = set(roots)  # walked on their own
+    referenced = set()
+
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError):  # a directory removed mid-walk references nothing
+            raise error
+
+    for done, root in enumerate(roots):
+        try:
+            for dp, dirs, files in os.walk(root, onerror=walk_error):
+                if time.monotonic() >= end:
+                    return None, f"referenced-package scan ran out of time after {done} of {len(roots)} checkouts"
+                dirs[:] = [d for d in dirs if d not in (".git", "node_modules") and os.path.join(dp, d) not in nested]
+                for path in nuget_assets_files(dp, dirs, files):
+                    try:
+                        referenced |= nuget_asset_libraries(path)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                        return None, f"cannot read {path} ({type(error).__name__})"
+        except OSError as error:
+            return None, f"cannot walk {error.filename or root} ({type(error).__name__})"
+    return referenced, None
 
 
 def docker_pressure(ctx: Ctx):
@@ -1512,29 +1631,45 @@ def apply_docker(ctx: Ctx, d):
     if not ctx.ready():
         return
     plan_rmi_for(ctx, d)  # recompute: prunes may free images
-    for it in ctx.items(d["rmi"]):
-        remove_image(it)
+    for index, it in enumerate(ctx.items(d["rmi"])):
+        if not remove_image(it):
+            for left in d["rmi"][index + 1:]:
+                left["result"] = PHASE_SKIP
+            break
+
+
+PHASE_SKIP = "skipped: an integration phase runs or starts, or the phase state is unknown"
 
 
 def remove_image(it):
-    """`docker rmi` (never -f). Dev items are removed per tag, and only while the tag still points at the planned image."""
+    """`docker rmi` (never -f). Dev items are removed per tag, and only while the tag still points at the planned image.
+
+    The guard and the phase check cover one `docker rmi` at a time, because a starting integration phase waits only
+    for a bounded time. Returns False when the phases do not allow more removals.
+    """
+    pi_phase = Path(__file__).resolve().with_name("pi-phase")
     per_tag = it.get("dev") or it.get("per_tag")
-    for target in it["refs"] if per_tag else [it["id"]]:
-        if per_tag:
-            rc, out, e = run(["docker", "image", "inspect", "-f", "{{.Id}}", target], timeout=60)
-            if rc != 0 or out.strip() != it["id"]:
-                it["result"] = f"skipped: {target} changed or gone"
-                return
-        rc, out, e = run(["docker", "rmi", target], timeout=120)
+    for done, target in enumerate(it["refs"] if per_tag else [it["id"]]):
+        with PHASE_STATUS["image_removal"](pi_phase) as held:
+            if not held or not docker_phases_safe():
+                it["result"] = PHASE_SKIP + (f"; {done} of {len(it['refs'])} tags removed" if done else "")
+                return False
+            if per_tag:
+                rc, out, e = run(["docker", "image", "inspect", "-f", "{{.Id}}", target], timeout=60)
+                if rc != 0 or out.strip() != it["id"]:
+                    it["result"] = f"skipped: {target} changed or gone"
+                    return True
+            rc, out, e = run(["docker", "rmi", target], timeout=120)
         if rc == 0:
             it["result"] = "removed"
         elif re.search(r"dependent child|must be forced|in use|conflict|being used", e):
             it["result"] = "skipped: " + e.strip().splitlines()[-1][:120]
-            return
+            return True
         else:
             it["result"] = "failed: " + e.strip()[:150]
             it["failed"] = True
-            return
+            return True
+    return True
 
 
 # ----------------------------------------------------------------------------
@@ -2793,11 +2928,16 @@ def apply_nuget_paths(ctx, it):
     for vd in ctx.items(it["paths"]):
         reason = retained_reason(vd)
         ok, _ = nuget_eligible(vd, cutoff, root_real)
-        if reason or not ok or nuget_held(ctx, vd):
+        referenced = "/".join(vd.split(os.sep)[-2:]).lower() in ctx.nuget_referenced
+        if reason or referenced or not ok or nuget_held(ctx, vd):
             res["skipped"] += 1
             if reason:
                 it.setdefault("retained", []).append({"path": vd, "reason": reason})
             continue
+        busy = nuget_interrupted(ctx)  # last, so the answer is as fresh as possible
+        if busy:
+            res["stopped"] = busy
+            return
         r = trash_remove(vd, cutoff)
         if r == "deleted":
             res["deleted"] += 1
@@ -2858,6 +2998,10 @@ def apply_scheduled_nuget(ctx, it):
             batch = {"paths": [vd], "recover_trash": False}
             check_cache_deadline()
             apply_nuget_paths(ctx, batch)
+            stopped = batch["result"].get("stopped")
+            if stopped:
+                it["result"]["stopped"] = stopped
+                break  # the cursor stays before this version
             it["paths"].append(vd)
             it["size"] += size
             for key, value in batch["result"].items():
@@ -2869,9 +3013,9 @@ def apply_scheduled_nuget(ctx, it):
             if batch.get("incomplete"):
                 it["incomplete"] = True
                 break
+        rotation_advance("nuget", vd, ctx.deadline.notes)
         if not ctx.ready():
             break
-        rotation_advance("nuget", vd, ctx.deadline.notes)
         now = time.monotonic()
         if now - last_progress >= 15:
             progress(f"caches: nuget packages trim checked={checked} deleted={it['result']['deleted']}")
@@ -2923,7 +3067,13 @@ def apply_caches(ctx: Ctx, plan):
             trim_busy = nuget_busy_reason()
             if trim_busy:
                 it.update(action="skip", reason=trim_busy + " (re-check before delete)")
-            elif it.get("scheduled_trim"):
+                continue
+            referenced, unknown = nuget_referenced(ctx)
+            if unknown:
+                it.update(action="skip", reason=unknown)
+                continue
+            ctx.nuget_referenced, ctx.nuget_checked = referenced, None
+            if it.get("scheduled_trim"):
                 apply_scheduled_nuget(ctx, it)
             else:
                 apply_nuget_paths(ctx, it)
@@ -3015,7 +3165,7 @@ def render_caches(plan, apply, out):
                          + (f"  (cache {human(it['size'])})" if it.get("size") else "")])
         elif it["name"] == "nuget packages trim":
             det = f"{len(it['paths'])} versions, {human(it.get('size') or 0)}" + (f"; {it['note']}" if it.get("note") else "")
-            rows.append([it["name"], (f"deleted {r['deleted']}, failed {r['failed']}" + (f", recovered {r['recovered']} trash dirs" if r.get('recovered') else "") if r else "would delete") if apply else "would delete", det])
+            rows.append([it["name"], (f"deleted {r['deleted']}, failed {r['failed']}" + (f", recovered {r['recovered']} trash dirs" if r.get('recovered') else "") + (f", stopped: {r['stopped']}" if r.get('stopped') else "") if r else "would delete") if apply else "would delete", det])
         elif "reclaim" in it:
             det = f"{len(it['paths'])} entries, {human(it.get('size') or 0)}"
             rows.append([it["name"], (f"deleted {r['deleted']}, skipped {r['skipped']}, failed {r['failed']}, removed {human(r['freed'])} apparent"
@@ -3808,7 +3958,7 @@ class StepDeadlineReached(BIN_SWEEP["SweepInterrupted"]):
 
 
 def scheduled_bins(ctx, checkouts, probe):
-    """Adapt the bin sweep's deletion callback without changing its safety checks."""
+    """Adapt the bin sweep's deletion callback: stop at the step deadline."""
     namespace = BIN_SWEEP["sweep"].__globals__
     original = namespace["delete_candidate"]
 
@@ -3825,7 +3975,8 @@ def scheduled_bins(ctx, checkouts, probe):
         for checkout in ctx.items(c for c in checkouts if c.exists):
             try:
                 remaining = max(0, ctx.deadline.end - time.monotonic())
-                rows.extend(BIN_SWEEP["sweep"]([checkout.path], probe, True, budget=min(60, remaining)))
+                rows.extend(BIN_SWEEP["sweep"]([checkout.path], probe, True, budget=min(60, remaining),
+                                               mounts=bin_sweep_mounts))
             except StepDeadlineReached as stop:
                 rows.extend(stop.rows)
                 if not stop.rows:
@@ -3846,43 +3997,57 @@ def scheduled_steps(ctx, checkouts, notes, rep):
     for name in ("worktrees", "build", "docker", "caches", "handoffs", "bins"):
         if name not in ctx.args.steps:
             continue
-        if name == "caches":
-            caches_plan = apply_cache_step(ctx, checkouts, rep)
-            continue
-        ctx.deadline = StepDeadline(name, getattr(ctx.args, name + "_step_seconds"), notes)
-        progress(f"{name}: starting scheduled step")
-        if name == "worktrees":
-            for checkout in ctx.items(c for c in checkouts if c.kind == "linked"):
-                rows = plan_worktrees(ctx, [checkout], notes)
+        try:
+            if name in ("worktrees", "build", "caches") and ctx.snap is None:
+                ctx.snap = take_snapshot()
+            if name == "caches":
+                caches_plan = apply_cache_step(ctx, checkouts, rep)
+                continue
+            ctx.deadline = StepDeadline(name, getattr(ctx.args, name + "_step_seconds"), notes)
+            progress(f"{name}: starting scheduled step")
+            if name == "worktrees":
+                for checkout in ctx.items(c for c in checkouts if c.kind == "linked"):
+                    rows = plan_worktrees(ctx, [checkout], notes)
+                    if ctx.ready():
+                        measure_sizes(rows)
+                    failed = apply_worktrees(ctx, rows, by_path)
+                    wt_rows.extend(rows)
+                    queued.update(r["path"] for r in rows if r["action"] in ("remove", "removed"))
+                    if failed:
+                        rep["errors"].append(f"worktree removal failed, worktree processing stopped: {failed['path']}: {failed['result']}")
+                        break
+            elif name == "build":
+                ordered = rotation_order("build", checkouts, key=lambda c: c.path)
+                for checkout in ctx.items(ordered):
+                    row = plan_root_build(ctx, checkout, queued)
+                    apply_build(ctx, [row], by_path)
+                    build_rows.append(row)
+                    rotation_advance("build", checkout.path, notes)
+            elif name == "docker":
                 if ctx.ready():
-                    measure_sizes(rows)
-                failed = apply_worktrees(ctx, rows, by_path)
-                wt_rows.extend(rows)
-                queued.update(r["path"] for r in rows if r["action"] in ("remove", "removed"))
-                if failed:
-                    rep["errors"].append(f"worktree removal failed, worktree processing stopped: {failed['path']}: {failed['result']}")
-                    break
-        elif name == "build":
-            ordered = rotation_order("build", checkouts, key=lambda c: c.path)
-            for checkout in ctx.items(ordered):
-                row = plan_root_build(ctx, checkout, queued)
-                apply_build(ctx, [row], by_path)
-                build_rows.append(row)
-                rotation_advance("build", checkout.path, notes)
-        elif name == "docker":
-            if ctx.ready():
-                docker_plan = plan_docker(ctx)
-                apply_docker(ctx, docker_plan)
-        elif name == "handoffs":
-            rep["steps"]["handoffs"] = plan = plan_handoffs(ctx, checkouts)
-            apply_handoffs(ctx, plan)
-        else:
-            def probe(cmd, timeout=10):
-                rc, out, _ = run(cmd, timeout=timeout)
-                return out if rc == 0 else None
-            rep["steps"]["bins"] = {"rows": scheduled_bins(ctx, checkouts, probe)}
-        ctx.deadline.ready()
-        progress(f"{name}: scheduled step done")
+                    docker_plan = plan_docker(ctx)
+                    apply_docker(ctx, docker_plan)
+            elif name == "handoffs":
+                rep["steps"]["handoffs"] = plan = plan_handoffs(ctx, checkouts)
+                apply_handoffs(ctx, plan)
+            else:
+                def probe(cmd, timeout=10):
+                    rc, out, _ = run(cmd, timeout=timeout)
+                    return out if rc == 0 else None
+                rep["steps"]["bins"] = {"rows": scheduled_bins(ctx, checkouts, probe)}
+            ctx.deadline.ready()
+            progress(f"{name}: scheduled step done")
+        except SnapshotError as error:
+            # Unknown is never free: this step stops, and the failed evidence is dropped so
+            # that every later step has to pass its own check.
+            ctx.snap = None
+            rep["errors"].append(f"step {name} stopped, cannot determine what is in use: {error}")
+            if name == "caches":
+                caches_plan = rep["steps"].get("caches")
+                for item in (caches_plan or {}).get("items", []):
+                    if item["action"] == "run" and item.get("result") is None:
+                        item.update(action="skip", reason="process snapshot unavailable")
+            progress(f"{name}: stopped (no process snapshot)")
     ctx.deadline = None
     return wt_rows, build_rows, docker_plan, caches_plan
 
@@ -4001,35 +4166,44 @@ def main(argv=None):
             progress("checking docker state")
             ctx.docker_up = docker_running(notes)
             ctx.docker_unresponsive = any(note.startswith("docker unresponsive") for note in notes)
-        if not ctx.docker_up and not any(note.startswith("docker unresponsive") for note in notes):
+        if ctx.docker_up is False and not any(note.startswith("docker unresponsive") for note in notes):
             notes.append("docker is not running: docker step skipped, container mounts not checked")
 
         if need_fs:
             progress("lsof snapshot")
-            ctx.snap = take_snapshot()
+            try:
+                ctx.snap = take_snapshot()
+            except SnapshotError as e:
+                if not args.scheduled:
+                    raise
+                ctx.snap = None  # unknown: each scheduled step that needs it takes its own or stops
+                notes.append(f"first process snapshot failed, steps that need one retry it: {e}")
             progress("discovering checkouts")
             checkouts = discover(roots, notes)
             by_path = {c.path: c for c in checkouts}
             ctx.roots = PathSet([c.path for c in checkouts])
             ctx.checkouts = checkouts
-            rep["discovered"] = {"total": len(checkouts), "main": sum(c.kind == "main" for c in checkouts),
-                                 "linked": sum(c.kind == "linked" for c in checkouts)}
-            progress(f"{len(checkouts)} checkouts")
             if ctx.docker_up:
                 progress("checking docker mounts")
                 ctx.mounts = PathSet(docker_mounts_all())
-
-        if "handoffs" in args.steps and not need_fs:
+        elif "handoffs" in args.steps or "bins" in args.steps:
             progress("discovering checkouts")
             checkouts = discover(roots, notes)
+
+        needs_checkouts = [s for s in args.steps if s in ("build", "worktrees", "handoffs", "bins")]
+        if needs_checkouts or need_fs:
+            rep["discovered"] = {"total": len(checkouts), "main": sum(c.kind == "main" for c in checkouts),
+                                 "linked": sum(c.kind == "linked" for c in checkouts)}
+            progress(f"{len(checkouts)} checkouts")
+            if needs_checkouts and not checkouts:
+                notes.append(f"no checkouts found, nothing examined by: {', '.join(needs_checkouts)}")
         if "bins" in args.steps and not args.scheduled:
-            if not need_fs and not checkouts:
-                checkouts = discover(roots, notes)
             def bin_probe(cmd, timeout=10):
                 rc, out, _ = run(cmd, timeout=timeout)
                 return out if rc == 0 else None
             progress("bins: scanning")
-            rows = BIN_SWEEP['sweep']([c.path for c in checkouts if c.exists], bin_probe, args.apply)
+            rows = BIN_SWEEP['sweep']([c.path for c in checkouts if c.exists], bin_probe, args.apply,
+                                      mounts=bin_sweep_mounts)
             progress("bins: planned")
             rep["steps"]["bins"] = {"rows": rows}
             failures += sum(r['action'] == 'failed' for r in rows)

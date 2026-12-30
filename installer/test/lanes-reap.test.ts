@@ -474,11 +474,11 @@ test("build work in a grandchild keeps the lane busy", async () => {
   const f = fixture(); f.setBusy("102 101 bash -c 'dotnet build'\n103 102 dotnet build");
   await f.invoke("reap", "--json"); assert.equal(f.rows()[0].verdict, "keep"); assert.match(f.rows()[0].reason, /busy child/);
 });
-test("detached pi-phase status matches only the owning worktree", async () => {
-  for (const suffix of ["", "/installer", "-other"]) {
+test("detached pi-phase status matches only the owning worktree or an unknown one", async () => {
+  for (const suffix of ["", "/installer", "-other", undefined]) {
     const f = fixture(); const run = f.ctx.run; f.ctx.which = name => name === "pi-phase" ? "/stub/pi-phase" : undefined;
     f.ctx.run = async (cmd, args, options) => cmd === "/stub/pi-phase"
-      ? f.result(`pi-phase: build test pid=999 cwd=${f.cwd}${suffix} elapsed=2s running policy=direct source=cli`)
+      ? f.result(`pi-phase: build test pid=999 cwd=${suffix === undefined ? "?" : f.cwd + suffix} elapsed=2s running policy=direct source=cli`)
       : run(cmd, args, options);
     await f.invoke("reap", "--json"); assert.equal(f.rows()[0].verdict, suffix === "-other" ? "handoff" : "keep");
   }
