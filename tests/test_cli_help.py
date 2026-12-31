@@ -38,6 +38,7 @@ TOOLS = {
     "provider-restore": ("agent/bin/provider-restore", []),
     "reap-build-servers": ("agent/bin/reap-build-servers", []),
     "renice-builders": ("agent/bin/renice-builders", []),
+    "review-watch": ("agent/bin/review-watch", []),
     "secret-sweep": ("agent/bin/secret-sweep", []),
     "session-watchdog": ("agent/bin/session-watchdog", []),
     "publish-check": ("tools/publish-check.py", []),
